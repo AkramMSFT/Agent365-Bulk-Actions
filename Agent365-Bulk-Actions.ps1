@@ -11,7 +11,7 @@
     POST  /beta/copilot/admin/catalog/packages/{id}/block      block (and /unblock)
     POST  /beta/copilot/admin/catalog/packages/{id}/reassign   change the owner
     POST  /beta/identityProtection/riskyAgents/confirmCompromised   mark an agent identity compromised (and /dismiss)
-    POST  /beta/security/rules/detectionRules                  block a local AI agent on one device (Defender custom detection rule)
+    POST  /v1.0/security/rules/detectionRules                  block a local AI agent on one device (Defender custom detection rule)
     GET   /beta/identity/conditionalAccess/policies            which Conditional Access policies apply to an agent
     POST  /beta/identity/conditionalAccess/evaluate            Entra's What If evaluator: would a policy block this agent on this resource?
     GET   /beta/auditLogs/signIns                              the policy behind each agent sign-in (needs AuditLog.Read.All)
@@ -797,6 +797,25 @@ function Get-GraphAll {
     } while ($Uri)
 }
 
+# The service sends ownerId and the kinds firstParty, thirdParty, lob and shared, and now an owners list as well. The documentation
+# names only the owners list and the kinds microsoft, external, custom and shared, so a package in that form is read the same way.
+# ownerId is filled from owners only when the service sent no ownerId at all: the empty GUID it sends for no owner keeps its meaning.
+$script:PackageTypeAliases = @{ 'microsoft' = 'firstParty'; 'external' = 'thirdParty'; 'custom' = 'lob' }
+function ConvertTo-CatalogPackage {
+    param($Package)
+    if ($null -eq $Package) { return $Package }
+    $isMap = $Package -is [System.Collections.IDictionary]
+    $type = [string]$Package.type
+    if ($script:PackageTypeAliases.ContainsKey($type)) { $Package.type = $script:PackageTypeAliases[$type] }
+    $hasOwnerId = if ($isMap) { $Package.Contains('ownerId') } else { $Package.PSObject.Properties.Name -contains 'ownerId' }
+    if (-not $hasOwnerId) {
+        $user = @($Package.owners | Where-Object { [string]$_.resourceType -eq 'user' -and $_.resourceId } | Select-Object -First 1)
+        $id = if ($user.Count) { [string]$user[0].resourceId } else { $null }
+        if ($isMap) { $Package['ownerId'] = $id } else { $Package | Add-Member -NotePropertyName ownerId -NotePropertyValue $id }
+    }
+    $Package
+}
+
 function Get-Packages {
     param([switch]$AgentsOnly)
     $uri = if ($AgentsOnly) {
@@ -809,7 +828,7 @@ function Get-Packages {
         $pages++
         # Invoke-MgGraphRequest returns each item as a Hashtable; cast to PSCustomObject so
         # Select-Object / Format-Table can resolve displayName, id, isBlocked as real properties.
-        foreach ($v in $resp.value) { $all.Add([pscustomobject]$v) }
+        foreach ($v in $resp.value) { $all.Add((ConvertTo-CatalogPackage ([pscustomobject]$v))) }
         $uri = $resp.'@odata.nextLink'
         if ($uri -and $pages % 5 -eq 0) { Write-Progress -Activity 'Reading the agent catalog' -Status ("{0} packages so far" -f $all.Count) }
     } while ($uri)
@@ -1037,10 +1056,10 @@ function Get-IdentityOwners {
 }
 
 # The platform an agent runs on, as precisely as the data allows. The catalog names Copilot Studio, Foundry, Agent Builder,
-# Bedrock and SharePoint agents. Agents onboarded through the A365 SDK come back as "Not Available" there and "Other" in
-# Defender, but they are the only packages that carry an Entra agent identity (Defender also records a blueprint),
-# so that is how they are recognised. The remaining packages are Microsoft 365 apps from the store.
-$script:PlatformAliases = @{ 'AmazonBedrock' = 'Amazon Bedrock'; 'Microsoft Foundry' = 'Foundry'; 'Agent Builder in Microsoft 365 Copilot' = 'Microsoft 365 Copilot Agent Builder' }
+# Bedrock, Vertex AI, Salesforce and SharePoint agents. Agents onboarded through the A365 SDK come back as "Not Available"
+# there and "Other" in Defender, but they are the only packages that carry an Entra agent identity (Defender also records
+# a blueprint), so that is how they are recognised. The remaining packages are Microsoft 365 apps from the store.
+$script:PlatformAliases = @{ 'AmazonBedrock' = 'Amazon Bedrock'; 'GoogleVertexAI' = 'Google Vertex AI'; 'Microsoft Foundry' = 'Foundry'; 'Agent Builder in Microsoft 365 Copilot' = 'Microsoft 365 Copilot Agent Builder' }
 function Get-PlatformLabel {
     param([object]$Package, [object]$Info)
     foreach ($candidate in @($Package.platform, $Info.Platform)) {
@@ -1993,10 +2012,10 @@ function Get-EndpointAiDetailRows {
 # ---------------------------------------------------------------------------------------------
 # Block a local AI agent on one device. Microsoft's own block (Shadow AI in the admin center) covers only OpenClaw, Node.js-based
 # agents and VS Code extensions, and acts through Intune. This uses a Defender custom detection rule instead: the rule matches
-# the tool's files on that device and stops and quarantines them each time they appear. Beta only.
+# the tool's files on that device and stops and quarantines them each time they appear.
 # Deleting the rule stops further quarantines. Files already quarantined stay quarantined until restored in Microsoft Defender.
 # ---------------------------------------------------------------------------------------------
-$script:DetectionRuleBase = 'https://graph.microsoft.com/beta/security/rules/detectionRules'
+$script:DetectionRuleBase = 'https://graph.microsoft.com/v1.0/security/rules/detectionRules'
 $script:BlockRulePrefix = 'a365ba-block-'
 # Rows that are not programs of their own: blocking them would mean blocking node, python or a data file.
 $script:NotBlockable = @('mcp-server', 'mcp-config', 'model-files')
@@ -2121,7 +2140,7 @@ function Test-LocalAgentBlockActive {
 }
 
 # Create one block rule per row. A row that cannot be blocked, or is already blocked, is skipped and says why. A rule that exists
-# but is disabled is switched back on with a complete update (the service replaces a rule from its full body).
+# but is disabled is switched back on with an update that sends the whole rule.
 function Invoke-LocalAgentBlock {
     param([object[]]$Rows, [switch]$PassThru)
     $who = (Get-MgContext).Account
@@ -3200,7 +3219,7 @@ function ConvertTo-PurviewAlert {
     $users = @($evidence | Where-Object { "$($_.'@odata.type')" -like '*userEvidence' } | ForEach-Object { $_.userAccount } | Where-Object { $_ })
     $apps = @($evidence | Where-Object { "$($_.'@odata.type')" -like '*cloudApplicationEvidence' } | ForEach-Object { [string]$_.appId } | Where-Object { $_ })
     [pscustomobject]@{
-        Source = $(if ([string]$Alert.serviceSource -eq 'microsoftInsiderRiskManagement') { 'Insider Risk alert' } else { 'DLP alert' })
+        Source = $(if ('microsoftInsiderRiskManagement' -in @([string]$Alert.serviceSource, [string]$Alert.detectionSource)) { 'Insider Risk alert' } else { 'DLP alert' })
         Title = [string]$Alert.title; PolicyId = [string]$Alert.alertPolicyId; Severity = ([string]$Alert.severity); Status = [string]$Alert.status
         Category = [string]$Alert.category; Link = [string]$Alert.alertWebUrl
         Created = (ConvertTo-EndpointTime $Alert.createdDateTime)
@@ -3306,12 +3325,13 @@ function Get-AgentPolicyHitsReport {
     [pscustomobject]@{ Rows = @(Select-ChosenAgentRows -Rows $all -OnlyIds $OnlyIds); AllRows = $all; Note = $userNote; AlertCount = $alerts.Count }
 }
 
-# DLP and Insider Risk alerts of the last 30 days from the Microsoft Graph alerts API.
+# DLP and Insider Risk alerts of the last 30 days from the Microsoft Graph alerts API. Insider Risk is a newer member of the
+# source list, which the service matches and returns only when the request asks for such members.
 function Get-PurviewAlerts {
     $since = (Get-Date).ToUniversalTime().AddDays(-30).ToString('yyyy-MM-ddTHH:mm:ssZ')
     foreach ($src in 'dataLossPrevention', 'microsoftInsiderRiskManagement') {
         $uri = ('https://graph.microsoft.com/v1.0/security/alerts_v2?$filter=serviceSource eq ''{0}'' and createdDateTime ge {1}&$top=100' -f $src, $since)
-        foreach ($a in (Get-GraphAll -Uri $uri)) { ConvertTo-PurviewAlert $a }
+        foreach ($a in (Get-GraphAll -Uri $uri -Headers @{ Prefer = 'include-unknown-enum-members' })) { ConvertTo-PurviewAlert $a }
     }
 }
 
@@ -3616,16 +3636,17 @@ AgentsInfo
 | distinct CatalogId, Agent, Platform, Server, Endpoint
 '@
 
-# Tool calls to MCP servers. Initialize and ListTools are the connection handshake, counted apart from the calls themselves.
+# Tool calls to MCP servers, as the agent's runtime, the Agent 365 gateway or the MCP server itself reports them. Initialize
+# and ListTools are the connection handshake, counted apart from the calls themselves.
 $script:McpUsageKql = @'
 CloudAppEvents
-| where Timestamp > ago(30d) and ActionType in ("ExecuteToolByGateway", "ExecuteToolBySDK")
+| where Timestamp > ago(30d) and ActionType in ("ExecuteToolBySDK", "ExecuteToolByGateway", "ExecuteToolByMCPServer")
 | extend d = todynamic(RawEventData)
 | extend ToolType = tostring(d.ToolType), Server = tostring(d.ToolServerName), Tool = tostring(d.ToolName)
 | extend Server = iff(isempty(Server) and Tool startswith "mcp_", extract(@"^(mcp_[A-Za-z0-9]+)", 1, Tool), Server)
-| where isnotempty(Server) and (ActionType == "ExecuteToolByGateway" or ToolType startswith "MCP" or isnotempty(tostring(d.ToolServerName)) or Tool startswith "mcp_")
+| where isnotempty(Server) and (ActionType in ("ExecuteToolByGateway", "ExecuteToolByMCPServer") or ToolType startswith "MCP" or isnotempty(tostring(d.ToolServerName)) or Tool startswith "mcp_")
 | extend Op = iff(ToolType has "Initialize" or ToolType has "ListTools", "connect", "call"),
-         Via = case(ActionType == "ExecuteToolByGateway", "Agent 365 gateway", ToolType has "Power Platform", "Power Platform connector", "Agent SDK"),
+         Via = case(ActionType == "ExecuteToolByGateway", "Agent 365 gateway", ActionType == "ExecuteToolByMCPServer", "MCP server", ToolType has "Power Platform", "Power Platform connector", "Agent SDK"),
          Failed = isnotempty(tostring(d.ErrorMessage)) or isnotempty(tostring(d.ErrorCode))
 | summarize Calls = countif(Op == "call"), Calls7 = countif(Op == "call" and Timestamp > ago(7d)), Calls14 = countif(Op == "call" and Timestamp > ago(14d)),
             Connects = countif(Op == "connect"), Errors = countif(Failed), Last = max(Timestamp), LastCall = maxif(Timestamp, Op == "call"),
@@ -3717,13 +3738,13 @@ function Get-McpBlueprintPackages {
 }
 
 # The agent identities made from each blueprint, keyed by the blueprint's app id (lowercased): a { Id (lowercased); Name } for each,
-# or $null when Entra could not be read for that blueprint.
+# or $null when Entra could not be read for that blueprint. The agent identity list pages at 100 at most; later pages are followed.
 function Get-BlueprintIdentities {
     param([string[]]$AppIds)
     $map = @{}
     $apps = @($AppIds | Where-Object { $_ -match $script:GuidPattern } | ForEach-Object { $_.ToLowerInvariant() } | Get-Distinct)
     if ($apps.Count -eq 0) { return $map }
-    $reqs = @($apps | ForEach-Object { @{ id = $_; method = 'GET'; url = ("/servicePrincipals/microsoft.graph.agentIdentity?`$filter=agentIdentityBlueprintId eq '{0}'&`$select=id,displayName&`$top=999" -f $_) } })
+    $reqs = @($apps | ForEach-Object { @{ id = $_; method = 'GET'; url = ("/servicePrincipals/microsoft.graph.agentIdentity?`$filter=agentIdentityBlueprintId eq '{0}'&`$select=id,displayName&`$top=100" -f $_) } })
     $res = Invoke-GraphBatch -Version beta -Requests $reqs -Activity 'Reading agent blueprints'
     foreach ($a in $apps) {
         $r = $res[$a]
@@ -5547,7 +5568,7 @@ function Get-AgentIdentityStateMap {
 # The full picture of one agent. Entra lookups run only when the agent has an identity.
 function Get-AgentDetail {
     param([object]$Package)
-    $d = Invoke-Graph -Uri "$Base/$($Package.id)"
+    $d = ConvertTo-CatalogPackage (Invoke-Graph -Uri "$Base/$($Package.id)")
     $info = (Get-AgentInfoTable -TitleId $Package.id)[$Package.id.ToLowerInvariant()]
     $owner = Get-UserInfo $d.ownerId
     $identity = $null; $perms = @(); $owners = @(); $sponsors = @()
@@ -5999,8 +6020,8 @@ function Get-ActivityIndex {
     $kql = if ($HuntingQuery) { $HuntingQuery } else { $InventoryKql + @"
 CloudAppEvents
 | where Timestamp > ago(${win}d)
-| where ActionType in ("InvokeAgent", "InferenceCall", "ExecuteToolBySDK", "ConnectedAIAppInteraction",
-                       "CopilotInteraction", "AISpanOutput")
+| where ActionType in ("InvokeAgent", "InferenceCall", "ExecuteToolBySDK", "ExecuteToolByGateway", "ExecuteToolByMCPServer",
+                       "ConnectedAIAppInteraction", "CopilotInteraction", "AISpanOutput")
 | extend d = todynamic(RawEventData)
 | extend Keys = pack_array(tolower(tostring(coalesce(d.AgentId, d.agentId))),
                            tolower(tostring(d.TargetAgentId)), tolower(tostring(d.PlatformTargetAgentId)))
@@ -9498,7 +9519,7 @@ let people = agents
             Escalation = make_set_if(PersonManager, isnotempty(PersonManager) and PersonState != "Active", 5), Departments = make_set_if(PersonDepartment, isnotempty(PersonDepartment), 5)
     by AgentId;
 let usage = CloudAppEvents
-| where Timestamp > ago(window) and ActionType in ("InvokeAgent", "CopilotInteraction", "ConnectedAIAppInteraction", "ExecuteToolBySDK")
+| where Timestamp > ago(window) and ActionType in ("InvokeAgent", "CopilotInteraction", "ConnectedAIAppInteraction", "ExecuteToolBySDK", "ExecuteToolByGateway", "ExecuteToolByMCPServer")
 | extend EventId = tostring(RawEventData.Id),
          K = iff(ActionType == "InvokeAgent", tostring(RawEventData.TargetAgentId), tostring(RawEventData.AgentId)),
          P = iff(ActionType == "InvokeAgent", tostring(RawEventData.PlatformTargetAgentId), tostring(RawEventData.PlatformAgentId))
@@ -9632,7 +9653,7 @@ let blueprints = agents
 | where isnotempty(EntraBlueprintID)
 | summarize BlueprintAgents = dcount(AgentId), BlueprintAgentNames = make_set(Name, 5) by Key = tostring(EntraBlueprintID);
 let activity = CloudAppEvents
-| where Timestamp > ago(window) and ActionType in ("InvokeAgent", "ExecuteToolBySDK", "InferenceCall", "CopilotInteraction", "ConnectedAIAppInteraction")
+| where Timestamp > ago(window) and ActionType in ("InvokeAgent", "ExecuteToolBySDK", "ExecuteToolByGateway", "ExecuteToolByMCPServer", "InferenceCall", "CopilotInteraction", "ConnectedAIAppInteraction")
 | extend EventId = tostring(RawEventData.Id),
          K = iff(ActionType == "InvokeAgent", tostring(RawEventData.TargetAgentId), tostring(RawEventData.AgentId)),
          P = iff(ActionType == "InvokeAgent", tostring(RawEventData.PlatformTargetAgentId), tostring(RawEventData.PlatformAgentId)),
@@ -9966,7 +9987,7 @@ let conversations = CloudAppEvents
 | summarize arg_min(Timestamp, AccountObjectId, UserUpn) by Conversation
 | project Conversation, ActionUserId = AccountObjectId, ActionUser = UserUpn;
 let actions = CloudAppEvents
-| where Timestamp > ago(window) and ActionType in ("ExecuteToolBySDK", "InvokeAgent")
+| where Timestamp > ago(window) and ActionType in ("ExecuteToolBySDK", "ExecuteToolByGateway", "ExecuteToolByMCPServer", "InvokeAgent")
 | extend EventId = tostring(RawEventData.Id),
          K = iff(ActionType == "InvokeAgent", tostring(RawEventData.TargetAgentId), tostring(RawEventData.AgentId)),
          P = iff(ActionType == "InvokeAgent", tostring(RawEventData.PlatformTargetAgentId), tostring(RawEventData.PlatformAgentId)),
@@ -9989,7 +10010,7 @@ detections
 | join kind=inner actionsByAgent on AgentId
 | where ActionTime between (DetectionTime .. DetectionTime + lookahead)
 | extend SameUser = isnotempty(DetectionUserId) and DetectionUserId == ActionUserId
-| summarize ActionsAfter = count(), ToolCallsAfter = countif(ActionType == "ExecuteToolBySDK"), InvocationsAfter = countif(ActionType == "InvokeAgent"),
+| summarize ActionsAfter = count(), ToolCallsAfter = countif(ActionType in ("ExecuteToolBySDK", "ExecuteToolByGateway", "ExecuteToolByMCPServer")), InvocationsAfter = countif(ActionType == "InvokeAgent"),
             ActionsBySameUser = countif(SameUser), SameUserUpn = take_anyif(ActionUser, SameUser), FailedActions = countif(isnotempty(Error)),
             ToolsAfter = make_set_if(Tool, isnotempty(Tool), 20), McpServersAfter = make_set_if(McpServer, isnotempty(McpServer), 10),
             UsersAfter = make_set_if(ActionUser, isnotempty(ActionUser), 10), Conversations = dcountif(Conversation, isnotempty(Conversation)),
@@ -10104,7 +10125,7 @@ let signIns = EntraIdSpnSignInEvents
 | join kind=inner agentApps on $left.SignInKey == $right.AppId
 | summarize SignIns = count(), LastSignIn = max(Timestamp) by AgentId;
 let actions = CloudAppEvents
-| where Timestamp > ago(window) and ActionType in ("InvokeAgent", "ExecuteToolBySDK")
+| where Timestamp > ago(window) and ActionType in ("InvokeAgent", "ExecuteToolBySDK", "ExecuteToolByGateway", "ExecuteToolByMCPServer")
 | extend EventId = tostring(RawEventData.Id),
          K = iff(ActionType == "InvokeAgent", tostring(RawEventData.TargetAgentId), tostring(RawEventData.AgentId)),
          P = iff(ActionType == "InvokeAgent", tostring(RawEventData.PlatformTargetAgentId), tostring(RawEventData.PlatformAgentId)),
@@ -10118,7 +10139,7 @@ let activity = union
     actionsDirect,
     (actions | join kind=leftanti actionsDirect on EventId | where isnotempty(B) | join kind=inner blueprintKeys on $left.B == $right.Key)
 | summarize arg_max(Timestamp, ActionType) by AgentId, EventId
-| summarize Invocations = countif(ActionType == "InvokeAgent"), ToolCalls = countif(ActionType == "ExecuteToolBySDK"), LastActivity = max(Timestamp) by AgentId;
+| summarize Invocations = countif(ActionType == "InvokeAgent"), ToolCalls = countif(ActionType in ("ExecuteToolBySDK", "ExecuteToolByGateway", "ExecuteToolByMCPServer")), LastActivity = max(Timestamp) by AgentId;
 agents
 | join kind=inner granted on AgentId
 | join kind=leftouter roles on AgentId
@@ -10420,7 +10441,7 @@ let conversations = CloudAppEvents
 | summarize arg_min(Timestamp, UserUpn) by Conversation
 | project Conversation, UserUpn;
 let observed = CloudAppEvents
-| where Timestamp > ago(window) and ActionType == "ExecuteToolBySDK"
+| where Timestamp > ago(window) and ActionType in ("ExecuteToolBySDK", "ExecuteToolByGateway", "ExecuteToolByMCPServer")
 | extend EventId = tostring(RawEventData.Id), K = tostring(RawEventData.AgentId), P = tostring(RawEventData.PlatformAgentId),
          Tool = tostring(RawEventData.ToolName), ToolType = tostring(RawEventData.ToolType), ServerName = tostring(RawEventData.ToolServerName),
          Conversation = tostring(RawEventData.ConversationId), Error = tostring(RawEventData.ErrorMessage)
@@ -10485,7 +10506,7 @@ let conversations = CloudAppEvents
 | summarize arg_min(Timestamp, UserUpn) by Conversation
 | project Conversation, UserUpn;
 let toolCalls = CloudAppEvents
-| where Timestamp > ago(window) and ActionType == "ExecuteToolBySDK"
+| where Timestamp > ago(window) and ActionType in ("ExecuteToolBySDK", "ExecuteToolByGateway", "ExecuteToolByMCPServer")
 | extend EventId = tostring(RawEventData.Id), K = tostring(RawEventData.AgentId), P = tostring(RawEventData.PlatformAgentId), B = tostring(RawEventData.AgentBlueprintId),
          Tool = tostring(RawEventData.ToolName), ToolType = tostring(RawEventData.ToolType), McpServer = tostring(RawEventData.ToolServerName),
          Conversation = tostring(RawEventData.ConversationId), Error = tostring(RawEventData.ErrorMessage)
@@ -10588,7 +10609,7 @@ let declaredReach = agents
 | where isnotempty(Host) and not(isMicrosoft(Host))
 | project AgentId, Reach = strcat("Declared endpoint: ", Host);
 let searchReach = CloudAppEvents
-| where Timestamp > ago(window) and ActionType == "ExecuteToolBySDK"
+| where Timestamp > ago(window) and ActionType in ("ExecuteToolBySDK", "ExecuteToolByGateway", "ExecuteToolByMCPServer")
 | extend K = tostring(RawEventData.AgentId), P = tostring(RawEventData.PlatformAgentId), Tool = tostring(RawEventData.ToolName), ToolType = tostring(RawEventData.ToolType)
 | where ToolType == "Knowledge" and Tool matches regex "(?i)bing|web|internet|public"
 | extend Keys = pack_array(K, P)

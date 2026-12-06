@@ -175,7 +175,7 @@ With your own app, `-SignIn` asks only for what the app was granted. A mode that
 | Graph beta `/copilot/admin/catalog/packages` | Block, unblock and reassign, which `v1.0` does not offer |
 | Graph `/security/runHuntingQuery` (Defender Advanced Hunting) | Usage telemetry, alerts, detections, the per-agent records (tools, MCP servers, sharing) and the endpoint telemetry behind Endpoint AI |
 | Graph Entra endpoints (agent identities, users, groups, permission grants) | Identity state, owners, sponsors, permissions, managers |
-| Graph beta `/security/rules/detectionRules` | Blocking a local AI agent on a device (a Defender custom detection rule that stops and quarantines its files) |
+| Graph `v1.0` `/security/rules/detectionRules` | Blocking a local AI agent on a device (a Defender custom detection rule that stops and quarantines its files) |
 | Graph beta `/identityProtection/riskyAgents` | Reading an agent identity's risk, confirming it compromised or dismissing the risk |
 | Graph beta `/identity/conditionalAccess/policies` | Reading Conditional Access policies; creating, updating and deleting this tool's MCP block policies |
 | Graph beta `/identity/conditionalAccess/evaluate` | Entra's What If evaluator: would a policy block this agent on this resource |
@@ -210,7 +210,7 @@ The picture is assembled from four places, because no single API holds all of it
 
 `-Inventory` makes one catalog call and one Defender query. `-Deep` adds one call per agent for usage and availability, and `-WithPermissions` adds the identity's permissions, so both take longer on a large catalog. Fields a tenant does not populate are left blank.
 
-The **Platform** column shows the catalog's platform when it names one (Copilot Studio, Foundry, Microsoft 365 Copilot Agent Builder, Amazon Bedrock, SharePoint). Agents onboarded through the Agent 365 SDK are reported as `Not Available` by the catalog and `Other` by Defender, so they are recognised by their Entra agent identity and shown as **A365 SDK agent**; remaining store packages show as **Microsoft 365 app**.
+The **Platform** column shows the catalog's platform when it names one (Copilot Studio, Foundry, Microsoft 365 Copilot Agent Builder, Amazon Bedrock, Google Vertex AI, Salesforce, SharePoint). Agents onboarded through the Agent 365 SDK are reported as `Not Available` by the catalog and `Other` by Defender, so they are recognised by their Entra agent identity and shown as **A365 SDK agent**; remaining store packages show as **Microsoft 365 app**.
 
 ### Block, unblock and undo
 
@@ -452,7 +452,7 @@ In the console, select a tool on the Shadow AI page and press **Block on this de
 - **Timing.** Defender runs the rule when it is created and then every hour. The files are stopped and quarantined each time it finds them, so the effect is not instant.
 - **What cannot be blocked.** MCP server and model-file rows (they are not programs of their own), files in the Windows folder, and Microsoft's own app packages. A tool installed from the Microsoft Store is allowed, with a warning: Defender may not be able to quarantine files in that protected folder.
 - **Undo.** Deleting the rule (`-UnblockLocalAgent`, `-Undo`, **Remove block**) stops further quarantines. Files already quarantined stay quarantined until you restore them in Microsoft Defender. The service accepts the delete at once, but its rule list can keep showing the rule for several minutes.
-- **Requirements.** The `CustomDetection.ReadWrite.All` permission, and a Defender role that manages custom detections and can remediate files, such as Security Administrator. The device must be onboarded to Defender for Endpoint. The API is beta.
+- **Requirements.** The `CustomDetection.ReadWrite.All` permission, and a Defender role that manages custom detections and can remediate files, such as Security Administrator. The device must be onboarded to Defender for Endpoint.
 
 
 ### Contain and clean up
@@ -613,7 +613,7 @@ Agent 365's Tools registry (**Agents > Tools** in the Microsoft 365 admin center
 | --- | --- | --- |
 | Permission | Whether the agent may call the server | Entra delegated permission grants. Each Microsoft MCP server is its own application with the scope `Tools.ListInvoke.All` (*Own*). Agents set up earlier hold shared scopes, `McpServers.<Name>.All`, on the one *Agent Tools* application (*Shared*). A grant to a blueprint reaches its agent identities only when the blueprint lists the server as inheritable (*Blueprint only* when it does not). |
 | Set up | The MCP servers the agent declares | Defender Advanced Hunting, `AgentsInfo` |
-| Calls | The tool calls the agent made: how many in the period, when, which tools and how (Agent 365 gateway, SDK or Power Platform connector) | Defender Advanced Hunting, `CloudAppEvents` events `ExecuteToolByGateway` and `ExecuteToolBySDK` |
+| Calls | The tool calls the agent made: how many in the period, when, which tools and how (Agent 365 gateway, SDK, MCP server or Power Platform connector) | Defender Advanced Hunting, `CloudAppEvents` events `ExecuteToolBySDK`, `ExecuteToolByGateway` and `ExecuteToolByMCPServer` |
 | Block | Whether a Conditional Access policy that names the server blocks the agent: *Blocked*, *Partly blocked* (its identity or its agent user account only), *Report-only* | Microsoft Entra Conditional Access |
 
 - **Output.** A summary line, a *By server* table (agents with a permission, agents that set it up, agents that called it, calls, blocks) and one row per agent and server with a note such as *Has the permission but no call in 30 days*. `-Unused` lists only permissions with no call in the period, the candidates to remove. `-OutFile` writes every row with the permission detail, the tools called and the block policies.
@@ -890,7 +890,7 @@ Use one primary mode per run. Options marked "with ..." only apply to that mode.
 - **MCP access shows what Entra and Defender can see.** Registry status, tool switches and calls older than about 30 days are not shown. A Copilot Studio agent's MCP servers come through Power Platform connectors and carry no Entra permission, so they show as set up and called, never as granted.
 - **An agent identity's own tokens cannot be revoked.** `-RevokeSessions` ends the sessions of agent user accounts only, and only Exchange, SharePoint, Teams and Microsoft Graph refuse tokens already issued; elsewhere a token lasts until it expires, about an hour.
 - **E7 is recognised by name or by its Agent 365 plan.** The Learn licensing reference lists no E7 SKU yet, so a user counts as E7-licensed when a SKU name contains E7, and as Agent 365-licensed when a SKU carries the `AGENT_365` plan.
-- **Beta APIs.** Block, unblock, reassign, the Entra agent-identity calls, the Entra agent-risk calls, the Conditional Access policy calls and the Defender custom detection rules used to block a local AI agent target `/beta` and can change without notice. Listing, details and the availability scope use `v1.0`.
+- **Beta APIs.** Block, unblock, reassign, the Entra agent-identity calls, the Entra agent-risk calls, and the Conditional Access policy calls target `/beta` and can change without notice. Listing, details, the availability scope and the Defender custom detection rules used to block a local AI agent use `v1.0`.
 - **Reassigning Copilot Studio agents can fail at the service.** The package reassign call can answer HTTP 424 with "An error occurred while reassigning the agent" or "The agent could not be reassigned in Power Platform". It was observed for every Copilot Studio agent in one tenant, including agents with a valid owner and a reassignment to the current owner, and the Microsoft 365 admin center's Assign new owner failed the same way, so the cause is on the service side. For a support case use the `request-id` and `client-request-id` from the response. Setting the owner in Copilot Studio, or adding a sponsor or owner on the Entra identity, are the alternatives.
 - **No delete and no clear.** The catalog API cannot delete an agent or clear an owner. The Agent 365 Tools registry (its list of MCP servers, its Block and its tool switches) has no public API either: `-McpAccess` reads permissions, set-up servers and calls instead, and `-BlockMcp` blocks per agent with Conditional Access or, with `-Via Permission`, removes the agent's permission.
 - **Write calls are delegated-only.** Block, unblock, reassign, restrict and sponsor changes need a signed-in administrator and have no app-only option. A scheduled task can reuse a saved administrator sign-in (create it with `-SignIn`, as the account that runs the task) until it expires; the run then fails with a message to run `-SignIn` again.
@@ -947,8 +947,8 @@ Activity (`-By activity`), always over the full 30 days:
 ```kql
 CloudAppEvents
 | where Timestamp > ago(30d)
-| where ActionType in ("InvokeAgent", "InferenceCall", "ExecuteToolBySDK", "ConnectedAIAppInteraction",
-                       "CopilotInteraction", "AISpanOutput")
+| where ActionType in ("InvokeAgent", "InferenceCall", "ExecuteToolBySDK", "ExecuteToolByGateway", "ExecuteToolByMCPServer",
+                       "ConnectedAIAppInteraction", "CopilotInteraction", "AISpanOutput")
 | extend d = todynamic(RawEventData)
 | extend Keys = pack_array(tolower(tostring(coalesce(d.AgentId, d.agentId))),
                            tolower(tostring(d.TargetAgentId)), tolower(tostring(d.PlatformTargetAgentId)))
