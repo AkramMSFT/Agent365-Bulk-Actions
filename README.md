@@ -2,7 +2,7 @@
 
 A single PowerShell tool for Microsoft Agent 365 and Microsoft 365 Copilot administrators. It lists, inspects, contains and governs the agents in the organization catalog in bulk, from the command line or from a desktop console.
 
-**[Download the latest version](https://github.com/AkramMSFT/Agent365-Bulk-Actions/archive/refs/heads/main.zip)**, then follow the [Quick start](#quick-start). The `main` branch is always the latest version.
+**[Download the latest version](https://github.com/AkramMSFT/Agent365-Bulk-Actions/archive/refs/heads/main.zip)**, then follow the [Quick start](#quick-start). The `main` branch is always the latest version. The [changelog](CHANGELOG.md) lists what has changed.
 
 > [!IMPORTANT]
 > Block, unblock and reassign, and the Entra agent-identity and agent-risk calls, use Microsoft Graph **`/beta`** endpoints, which Microsoft does not recommend for production automation. Try it in a lab tenant first. Every write previews first, asks for confirmation and writes a log that can be undone.
@@ -1020,6 +1020,8 @@ Invoke-ScriptAnalyzer -Path .\tools\Watch-GraphApi.ps1 -Settings .\PSScriptAnaly
 ```
 
 Dot-sourcing the script (`. .\Agent365-Bulk-Actions.ps1`) loads its functions without signing in or running anything, which is how the tests exercise them with mocked Graph calls.
+
+Every change that reaches `main` adds an entry to [CHANGELOG.md](CHANGELOG.md), dated by the day it is merged, under **New features**, **Changes** or **Bug fixes**.
 
 ### Graph API watch
 
