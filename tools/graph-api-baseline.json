@@ -343,58 +343,6 @@
         "sessionControls.globalSecureAccessFilteringProfile.isEnabled",
         "sessionControls.globalSecureAccessFilteringProfile.profileId"
       ]
-    },
-    {
-      "path": "/security/rules/detectionRules",
-      "inV1": true,
-      "v1Lacks": [
-        "detectionAction.alertTemplate.category",
-        "detectionAction.alertTemplate.eventGroupingKind",
-        "detectionAction.alertTemplate.impactedAssets",
-        "detectionAction.alertTemplate.mitreTechniques",
-        "detectionAction.incidentConfiguration",
-        "detectionAction.incidentConfiguration.isExcludedFromIncidentCorrelation",
-        "detectionAction.organizationalScope.scopeNames",
-        "detectionAction.organizationalScope.scopeType",
-        "detectionAction.responseActions",
-        "detectorId",
-        "isEnabled",
-        "lastRunDetails",
-        "lastRunDetails.errorCode",
-        "lastRunDetails.failureReason",
-        "lastRunDetails.lastRunDateTime",
-        "lastRunDetails.status",
-        "queryCondition.lastModifiedDateTime",
-        "schedule.lookback",
-        "schedule.nextRunDateTime",
-        "schedule.period"
-      ]
-    },
-    {
-      "path": "/security/rules/detectionRules/{id}",
-      "inV1": true,
-      "v1Lacks": [
-        "detectionAction.alertTemplate.category",
-        "detectionAction.alertTemplate.eventGroupingKind",
-        "detectionAction.alertTemplate.impactedAssets",
-        "detectionAction.alertTemplate.mitreTechniques",
-        "detectionAction.incidentConfiguration",
-        "detectionAction.incidentConfiguration.isExcludedFromIncidentCorrelation",
-        "detectionAction.organizationalScope.scopeNames",
-        "detectionAction.organizationalScope.scopeType",
-        "detectionAction.responseActions",
-        "detectorId",
-        "isEnabled",
-        "lastRunDetails",
-        "lastRunDetails.errorCode",
-        "lastRunDetails.failureReason",
-        "lastRunDetails.lastRunDateTime",
-        "lastRunDetails.status",
-        "queryCondition.lastModifiedDateTime",
-        "schedule.lookback",
-        "schedule.nextRunDateTime",
-        "schedule.period"
-      ]
     }
   ],
   "v1.0": [

@@ -1213,11 +1213,50 @@ Describe 'Lean read keeps exact counts' {
     }
 }
 
+Describe 'Catalog package forms' {
+    It 'reads a package in the documented form as the service form' {
+        $p = ConvertTo-CatalogPackage ([pscustomobject]@{ id = 'T_1'; type = 'custom'; owners = @(@{ resourceId = 'g-1'; resourceType = 'group' }, @{ resourceId = 'u-1'; resourceType = 'user' }) })
+        $p.type | Should -Be 'lob'; $p.ownerId | Should -Be 'u-1'
+        (ConvertTo-CatalogPackage ([pscustomobject]@{ id = 'T_2'; type = 'microsoft' })).type | Should -Be 'firstParty'
+        (ConvertTo-CatalogPackage ([pscustomobject]@{ id = 'T_3'; type = 'external' })).type | Should -Be 'thirdParty'
+        $none = ConvertTo-CatalogPackage ([pscustomobject]@{ id = 'T_4'; type = 'shared'; owners = @() })
+        $none.PSObject.Properties.Name | Should -Contain 'ownerId'; $none.ownerId | Should -BeNullOrEmpty
+    }
+    It 'leaves the service form as it is, including the empty owner' {
+        $zero = '00000000-0000-0000-0000-000000000000'
+        $p = ConvertTo-CatalogPackage ([pscustomobject]@{ id = 'T_5'; type = 'shared'; ownerId = $zero; owners = @(@{ resourceId = 'u-9'; resourceType = 'user' }) })
+        $p.type | Should -Be 'shared'; $p.ownerId | Should -Be $zero
+    }
+    It 'reads a detail record returned as a hashtable' {
+        $d = ConvertTo-CatalogPackage @{ id = 'T_6'; type = 'external'; owners = @(@{ resourceId = 'u-6'; resourceType = 'user' }) }
+        $d.type | Should -Be 'thirdParty'; $d['ownerId'] | Should -Be 'u-6'
+    }
+    It 'applies to every catalog page' {
+        Mock Invoke-Graph { @{ value = @(@{ id = 'T_7'; displayName = 'Doc form'; type = 'custom'; owners = @(@{ resourceId = 'u-7'; resourceType = 'user' }); supportedHosts = @('Copilot') }) } }
+        $p = @(Get-Packages)
+        $p[0].type | Should -Be 'lob'; $p[0].ownerId | Should -Be 'u-7'
+    }
+}
+
+Describe 'Tool call events' {
+    It 'reads every kind of tool call wherever a query reads tool calls' {
+        $text = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\Agent365-Bulk-Actions.ps1')
+        $lines = @($text -split "`r?`n" | Where-Object { $_ -match 'ExecuteToolBySDK' })
+        $lines.Count | Should -BeGreaterThan 8
+        foreach ($l in $lines) { foreach ($t in 'ExecuteToolByGateway', 'ExecuteToolByMCPServer') { $l | Should -Match $t } }
+    }
+    It 'names the route of a call made through an MCP server' {
+        $script:McpUsageKql | Should -Match '"ExecuteToolByMCPServer", "MCP server"'
+    }
+}
+
 Describe 'Get-PlatformLabel' {
     It 'uses the catalog platform when it names one, with readable names' {
         (Get-PlatformLabel (New-Pkg 'P_1' 'a') $null) | Should -Be 'Copilot Studio'
         $b = New-Pkg 'P_2' 'b'; $b.platform = 'AmazonBedrock'
         (Get-PlatformLabel $b $null) | Should -Be 'Amazon Bedrock'
+        $g = New-Pkg 'P_4' 'g'; $g.platform = 'GoogleVertexAI'
+        (Get-PlatformLabel $g $null) | Should -Be 'Google Vertex AI'
     }
     It 'falls back to a specific Defender platform, ignoring Other' {
         $p = New-Pkg 'P_3' 'c'; $p.platform = 'Not Available'
@@ -2384,7 +2423,7 @@ Describe 'Local AI agent block: creating and removing' {
         Mock Invoke-Graph {
             $script:calls += $Uri
             if ($Uri -like '*skip=1') { @{ value = @(@{ id = 'a365ba-block-cursor-aaa'; displayName = 'c' }) } }
-            else { @{ value = @(@{ id = 'a365ba-block-ollama-bbb'; displayName = 'o' }, @{ id = 'someone-elses-rule'; displayName = 'x' }); '@odata.nextLink' = 'https://graph.microsoft.com/beta/security/rules/detectionRules?skip=1' } }
+            else { @{ value = @(@{ id = 'a365ba-block-ollama-bbb'; displayName = 'o' }, @{ id = 'someone-elses-rule'; displayName = 'x' }); '@odata.nextLink' = 'https://graph.microsoft.com/v1.0/security/rules/detectionRules?skip=1' } }
         }
         $b = Get-LocalAgentBlocks
         ($b.Keys | Sort-Object) | Should -Be @('a365ba-block-cursor-aaa', 'a365ba-block-ollama-bbb')
@@ -2398,7 +2437,7 @@ Describe 'Local AI agent block: creating and removing' {
         $log[0].RuleId | Should -Be 'a365ba-block-ollama-0f1e2d3c4b5a'
         $log[0].Files | Should -Be 'C:\Users\alice\AppData\Local\Programs\Ollama\ollama.exe'
         $script:calls.Count | Should -Be 1
-        $script:calls[0].Uri | Should -Be 'https://graph.microsoft.com/beta/security/rules/detectionRules'
+        $script:calls[0].Uri | Should -Be 'https://graph.microsoft.com/v1.0/security/rules/detectionRules'
         ($script:calls[0].Body | ConvertFrom-Json).id | Should -Be 'a365ba-block-ollama-0f1e2d3c4b5a'
     }
     It 'skips a row that is already blocked or cannot be blocked, and sends nothing' {
@@ -2429,7 +2468,7 @@ Describe 'Local AI agent block: creating and removing' {
         ($log | Where-Object RuleId -eq 'a365ba-block-ollama-aaa').Result | Should -Be 'Done'
         ($log | Where-Object RuleId -eq 'a365ba-block-bad-bbb').Result | Should -Be 'Failed'
         $script:calls[0].Method | Should -Be 'DELETE'
-        $script:calls[0].Uri | Should -Be 'https://graph.microsoft.com/beta/security/rules/detectionRules/a365ba-block-ollama-aaa'
+        $script:calls[0].Uri | Should -Be 'https://graph.microsoft.com/v1.0/security/rules/detectionRules/a365ba-block-ollama-aaa'
     }
     It 'marks a row as blocked when its rule exists' {
         $data = @{
@@ -2495,7 +2534,7 @@ Describe 'Local AI agent block: how the service behaves' {
         $log[0].Result | Should -Be 'Done'
         $script:calls.Count | Should -Be 1
         $script:calls[0].Method | Should -Be 'PATCH'
-        $script:calls[0].Uri | Should -Be "https://graph.microsoft.com/beta/security/rules/detectionRules/$script:ruleId"
+        $script:calls[0].Uri | Should -Be "https://graph.microsoft.com/v1.0/security/rules/detectionRules/$script:ruleId"
         $body = $script:calls[0].Body | ConvertFrom-Json
         $body.id | Should -Be $script:ruleId
         $body.status | Should -Be 'enabled'
@@ -3536,6 +3575,15 @@ Describe 'Purview policy hits' {
         $a.Source | Should -Be 'DLP alert'; $a.Title | Should -Be 'DLP-Copilot Studio agent sensitive'; $a.PolicyId | Should -Be 'pol-1'
         $a.UserIds | Should -Be @('u-1'); $a.User | Should -Be 'ann@contoso.com'; $a.AppIds | Should -Be @('app-1'); $a.Created | Should -BeOfType ([datetime])
         (ConvertTo-PurviewAlert @{ title = 'Risky agent'; serviceSource = 'microsoftInsiderRiskManagement'; evidence = @() }).Source | Should -Be 'Insider Risk alert'
+        (ConvertTo-PurviewAlert @{ title = 'Risky agent'; serviceSource = 'unknownFutureValue'; detectionSource = 'microsoftInsiderRiskManagement'; evidence = @() }).Source | Should -Be 'Insider Risk alert'
+    }
+    It 'asks the alerts API for newer source values, so Insider Risk alerts are matched and named' {
+        $script:alertCalls = @()
+        Mock Get-GraphAll { $script:alertCalls += [pscustomobject]@{ Uri = $Uri; Headers = $Headers }; @() }
+        @(Get-PurviewAlerts).Count | Should -Be 0
+        $script:alertCalls.Count | Should -Be 2
+        $script:alertCalls[1].Uri | Should -BeLike "*serviceSource eq 'microsoftInsiderRiskManagement'*"
+        foreach ($c in $script:alertCalls) { $c.Headers.Prefer | Should -Be 'include-unknown-enum-members' }
     }
     It 'reads the agent user accounts with the ids that lead back to their agents' {
         Mock Invoke-Graph { @{ value = @(@{ id = 'U-1'; displayName = 'Agent one'; identityParentId = 'P-1' }, @{ id = 'u-2'; displayName = 'Agent two'; identityParentId = 'p-2' }) } }
