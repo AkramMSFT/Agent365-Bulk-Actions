@@ -4,6 +4,58 @@ What changed in Agent365-Bulk-Actions, newest first. This page is for reference 
 
 Each entry is dated by the day the change reached `main`. Its changes are grouped under **New features**, **Changes** and **Bug fixes**.
 
+## 2026-12-24
+
+### New features
+
+- **Risk level.** All agents, **Details...**, `-RiskIndicators`, `-Detail` and `-Inventory` show the risk level Defender gives each agent, its three parts (exposure, blast radius and runtime), and Defender's recommendations. You can filter by High or by Medium or higher, a card on Home counts those agents, and Hunting has the query as **Agent risk levels**.
+- **Requests.** A new console page, **Agents > Requests**, and `-PendingRequests` list the agents waiting for an administrator. **Approve...** or `-ApproveRequest` applies a policy template and the audience you choose; **Reject...** or `-RejectRequest` declines a request to publish or update. Neither can be undone from the tool.
+- **Policy templates.** `-PolicyTemplates` lists the templates of the tenant, and with `-Template` the policies in one. Read-only.
+- **Email the owners and sponsors.** `-Notify`, or **Email the owners and sponsors** in the console's confirmation, tells the owners and sponsors of the agents a run blocked or unblocked, from your own mailbox. Each person gets one email with their agents, the reason (`-NotifyReason`) and who to contact (`-NotifyContact`). It is off unless you ask for it, the recipients show before you confirm, and the log records who was told.
+- **Confirm an agent as safe.** `-DismissRisk` with `-ConfirmSafe`, or **Entra risk > Confirm as safe...**, tells Entra ID Protection that a detection was wrong, instead of only dismissing the risk.
+- **Skills, MCP servers and tools inside an agent's package.** The details of an agent, now under **Tools and skills**, showed only what Defender lists, which leaves out what the agent's own package holds. They now show both. `-Inventory` has the new columns `PackageHolds` and, with `-Deep`, `PackageSkills` and `PackageMcpServers`; the *Tools* filter can find agents with skills.
+- **Tools an agent called.** **Read tools called** in the details, `-Detail` and `-Inventory -Deep` (`ToolsCalled`) show the tools an agent called in the last 30 days and point out names it does not declare.
+- **Who used an agent.** The Usage tab and `-Detail` list the users of an agent with their runs in the last 30 and 7 days.
+- **Tags** from the admin center show in the details, in a column, in the inventory and in the search. They cannot be changed here.
+- **More local AI tools recognised** on Shadow AI, among them Antigravity, Devin, Goose, Grok, Hermes, Kiro, OpenCode, Qwen, Trae and ZeroClaw.
+- **Plugins, skills and MCP servers.** A new console page, **Agents > Plugins and skills**, and `-CatalogTools` list every plugin, skill and MCP server package in the catalog: its publisher, whether it is blocked, whether it holds an agent, and the skills and MCP servers inside it. Packages that hold a Copilot agent can be blocked and unblocked there. The API refuses to block any other package, so for those the page says where to do it: the Microsoft 365 admin center, or the Tools page for an MCP server and chosen agents.
+- **Skills and plugins of local agents.** The same page, `-CatalogTools -OnDevices` and the details on Shadow AI show the skills and plugins found on Defender-onboarded devices. Defender keeps no inventory of them, so they come from the files written to the folders where AI tools keep them. A skill made of text only does not show, and a listed one was found on the device, not necessarily used.
+- **MCP servers of local agents, and whether they are in the registry.** The same page and `-CatalogTools -OnDevices` list the MCP servers each local agent is set up with: the agent, the device, the address or command, and when it was last seen. A remote server is compared with the registry by address, so one that only shares the name of a registered server is pointed out.
+- **Dark mode.** The console follows the Windows light or dark app setting, and the button beside **Refresh catalog** offers **Light**, **Dark** and **Use Windows setting**. A choice applies at once, without reading anything again, and is kept for the next time.
+
+### Changes
+
+- **The Risk indicator columns box is now Risk columns**, and the *Indicators* filter is now *Risk level*. The Home card counts agents at Medium or High risk instead of agents with any indicator.
+- **`-Inventory -Deep` says how long it can take** before it starts reading a large catalog.
+- **A name that `-Block` cannot find is explained.** The message now says that a plugin, skill or MCP server without a Copilot agent is listed by `-CatalogTools` and blocked in the admin center.
+- **A clearer console.** The console, its pages and its dialogs now share one look: one set of colours, buttons, lists and tables, with rounded cards that separate each part of a page. The top bar shows the account and the tenant apart, and Home cards carry an icon.
+- **Pages share one layout.** Each page has the name it has in the navigation, a line on what it is for, and its findings in a highlighted summary. Controls sit in a toolbar above the table, the details of the highlighted row sit in their own titled pane, and the notes under a page are shorter and lighter so the buttons stand out.
+- **All agents is easier to scan.** The filters sit in a panel with a label above each list and a **Reset filters** link, the actions moved to a command bar at the top of the table, grouped by what they do, and the Risk column shows a coloured tag. Each filter list starts at **No filter**.
+- **Search boxes say what they are for**, and long tooltips wrap.
+- **An empty page says when ticked agents limit it.** With agents ticked on All agents, Tools, Alerts and Policy hits cover only those. When nothing is left to show, the page now says so and how to see every agent, instead of only that nothing matches.
+- **A greyed-out button says why.** Its tooltip now shows while it is disabled. On Shadow AI, the details of the highlighted tool also say whether **Block on this device...** can block it, and if not, why: a tool Microsoft protects, a local MCP server that is not a program of its own, or no program file seen in the period.
+- **The confirmation button starts with a capital**, for example **Block 3 agents**.
+- **An undo from a log the tool did not write asks before every change.** The tool now records each log it writes. `-Undo` with any other log, or with one changed since, warns, shows each table and asks before each change, even with `-Force`. Where nobody can answer, as in a scheduled task, it changes nothing. Logs written before this change count as not written by the tool.
+- **Undo previews name things as the tenant does.** The tables shown before an undo name the holder of an MCP permission, the agent identity of an MCP block, the sponsor or owner to remove and the block rule to delete as Entra and Defender do, not as the log does. Restoring an owner shows who becomes the owner again, and restoring access shows how many users and groups get it back.
+- **Policy previews show the whole change.** `-Policy` shows whether a block also disables the agent identity, who a restriction allows, and each agent's new owner, before you confirm.
+- **Names cannot rewrite the screen.** Control characters and text-direction marks in agent, tool and server names show as `?` in the terminal, so a name built from them cannot hide or change rows of the table shown before a change.
+- **Requests go to Microsoft Graph only.** The tool refuses a request to any other address, or with a `.` or `..` segment in its path, so the sign-in token cannot be sent elsewhere and an id cannot point a change at another endpoint. Catalog ids are checked before they go into an address.
+- **MCP server addresses hide their keys.** A user name, password or query value in a remote MCP server's address shows as `***`.
+- **`Start-Console.cmd` unblocks only the tool's script**, not every file in its folder.
+- **A security policy.** [SECURITY.md](SECURITY.md) explains how to report a vulnerability privately, what the tool keeps on disk and what it connects to.
+
+### Bug fixes
+
+- **The guide said the risk level cannot be read.** Defender now holds it in Advanced Hunting, so the tool reads it.
+- **The guide said Defender alerts do not change the risk Entra holds for an agent.** They do now, so a Conditional Access policy on agent risk can act on them.
+- **Agents Entra lists as at risk with no risk level were counted as risky.** Entra now also returns such records. The Conditional Access check counts only agents that have a level.
+- **A `-WhatIf` preview started with a line about the tool's own sign-in file** when the sign-in used a device code. It now lists only what would change in the tenant.
+- **MCP servers of local agents were missed.** The tool read only Defender's latest record of each agent. A server that an earlier record had, or one of an agent removed since, did not show. It now reads every record in the period and says when a server was last seen.
+- **MCP servers of local agents had no name on Shadow AI.** Defender returns each one as text, which the tool did not read, so the name and command were empty and the risk rule for a server fetched by `npx` or `uvx` at every start did not apply to them. Both work now, so a tool may show a higher risk than before.
+- **`Start-Console.cmd` could start a program placed in its folder.** A file named `pwsh` or `where` next to it ran instead of the real program. It now runs programs from the system path only.
+- **A local AI agent block on macOS or Linux could match a whole folder tree.** In a path with forward slashes, a version folder matched every file below it, such as all of a Node.js install. It now matches that one folder, and the system folders of macOS and Linux are never included.
+- **The live Conditional Access test's cleanup acted on anything named like the test.** It dismissed the risk of, and deleted, every object whose name started with the test's name. It now removes what the run made, lists anything else with that name and removes it only once you confirm, and dismisses risk only on its own agent. It also needs `-TenantId` and asks before it creates anything.
+
 ## 2026-12-06
 
 ### Changes

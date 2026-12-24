@@ -4,6 +4,7 @@ BeforeAll {
     function Invoke-MgGraphRequest { throw 'Tests must mock Graph calls.' }
 
     . (Join-Path $PSScriptRoot '..\Agent365-Bulk-Actions.ps1')
+    $script:WrittenLogIndex = Join-Path ([IO.Path]::GetTempPath()) ('a365-written-logs-test-{0}.json' -f [guid]::NewGuid())
 
     function New-Pkg {
         param([string]$Id, [string]$Name, [bool]$Blocked = $false, [string]$OwnerId = '', [string]$IdentityId = '', [string]$Type = 'shared')
@@ -355,6 +356,21 @@ Describe 'Graph retry' {
         Invoke-Graph -Uri 'https://graph.microsoft.com/beta/x' | Should -Be 'ok'
         $script:calls | Should -Be 3
     }
+    It 'sends a change of several steps again only when the service refused to start it' {
+        Mock Start-Sleep { }
+        Mock Write-Warning { }
+        $script:answer = 503
+        Mock Invoke-MgGraphRequest {
+            $script:calls++
+            if ($script:calls -gt 1) { return 'ok' }
+            $ex = [System.Net.Http.HttpRequestException]::new('no')
+            $ex | Add-Member -NotePropertyName Response -NotePropertyValue ([pscustomobject]@{ StatusCode = $script:answer; Headers = [pscustomobject]@{ RetryAfter = $null } }) -Force
+            throw $ex
+        }
+        $script:calls = 0; { Invoke-Graph -Once -Method POST -Uri 'https://graph.microsoft.com/beta/x' } | Should -Throw; $script:calls | Should -Be 1
+        $script:calls = 0; $script:answer = 429; Invoke-Graph -Once -Method POST -Uri 'https://graph.microsoft.com/beta/x' | Should -Be 'ok'; $script:calls | Should -Be 2
+        $script:calls = 0; $script:answer = 503; Invoke-Graph -Method POST -Uri 'https://graph.microsoft.com/beta/x' | Should -Be 'ok'; $script:calls | Should -Be 2
+    }
 }
 
 Describe 'Policy plan' {
@@ -596,6 +612,70 @@ Describe 'Risk indicators' {
     }
 }
 
+Describe 'Risk levels from Defender' {
+    BeforeAll {
+        function New-Level { param([string]$TitleId, [string]$Level, [string]$Exposure = 'None', [string]$Name = 'X')
+            [pscustomobject]@{ TitleId = $TitleId; Name = $Name; Platform = 'Copilot Studio'; Level = $Level; Exposure = $Exposure; BlastRadius = 'Low'; Runtime = 'Not applicable'
+                               ExposureIndicators = @(); BlastIndicators = @(); Recommendations = @(); RuntimeAlerts = @(); Modified = $null } }
+    }
+    AfterEach { $script:HuntingCache.Remove('risklevels') }
+    It 'reads the level, its parts and the advice, whether lists arrive as objects or as JSON text, once in ten minutes' {
+        $script:HuntingCache.Remove('risklevels')
+        Mock Invoke-HuntingQuery {
+            @([pscustomobject]@{ TitleId = 't_a'; Name = 'Alpha'; Platform = 'Copilot Studio'; Level = 'high'; Modified = '2026-12-20T10:00:00Z'; Exposure = 'medium'; BlastRadius = 'low'; Runtime = 'high'
+                  ExposureIndicators = @('Weak instructions'); BlastIndicators = '["Connection count: 3"]'
+                  ExposureAdvice = @('{"title":"Strengthen the instructions"}'); BlastAdvice = @([pscustomobject]@{ title = 'Strengthen the instructions' }, [pscustomobject]@{ title = 'Remove unused connections' })
+                  RuntimeAlerts = @([pscustomobject]@{ displayName = 'Prompt injection'; severity = 'high' }) },
+              [pscustomobject]@{ TitleId = 't_b'; Name = 'Beta'; Platform = 'Other'; Level = 'notApplicable'; Modified = ''; Exposure = 'low'; BlastRadius = ''; Runtime = 'notApplicable' })
+        }
+        $null = @(Get-AgentRiskLevels); $l = @(Get-AgentRiskLevels)
+        Should -Invoke Invoke-HuntingQuery -Times 1 -Exactly
+        $l.Count | Should -Be 2
+        $l[0].Level | Should -Be 'High'; $l[0].Exposure | Should -Be 'Medium'; $l[0].Runtime | Should -Be 'High'
+        $l[0].ExposureIndicators | Should -Be @('Weak instructions'); $l[0].BlastIndicators | Should -Be @('Connection count: 3')
+        $l[0].Recommendations | Should -Be @('Strengthen the instructions', 'Remove unused connections')
+        $l[0].RuntimeAlerts | Should -Be @('Prompt injection (high)')
+        $l[1].Level | Should -Be 'Not applicable'; $l[1].BlastRadius | Should -Be ''; $l[1].Modified | Should -BeNullOrEmpty
+    }
+    It 'asks for the undocumented column in a way that gives no rows, not an error, where a tenant lacks it' {
+        $script:RiskLevelKql | Should -Match 'column_ifexists\("AgentRisk"'
+    }
+    It 'writes a level with the parts that have one' {
+        Format-AgentRiskLevel ([pscustomobject]@{ Level = 'High'; Exposure = 'Medium'; BlastRadius = 'None'; Runtime = 'High' }) | Should -Be 'High (exposure medium, runtime high)'
+        Format-AgentRiskLevel ([pscustomobject]@{ Level = 'None'; Exposure = 'None'; BlastRadius = ''; Runtime = 'Not applicable' }) | Should -Be 'None'
+        Format-AgentRiskLevel $null | Should -Be ''
+    }
+    It 'adds levels to the indicator rows, highest first, and lists a rated agent the graph does not have' {
+        $pk = @([pscustomobject]@{ id = 'T_A'; displayName = 'Alpha' }, [pscustomobject]@{ id = 'T_A2'; displayName = 'Alpha (published)' }, [pscustomobject]@{ id = 'T_B'; displayName = 'Beta' })
+        $row = [pscustomobject]@{ Agent = 'Alpha'; Ids = @('T_A', 'T_A2'); Indicators = @('Published agent') }
+        $rows = @(Add-RiskLevelRows -Rows @($row) -Packages $pk -Levels @((New-Level 't_a' 'Low'), (New-Level 't_a2' 'Medium'), (New-Level 't_b' 'High'), (New-Level 't_gone' 'Medium' -Name 'Gone'), (New-Level 't_gone2' 'Not applicable')))
+        $rows.Agent | Should -Be @('Beta', 'Alpha', 'Gone')
+        $rows[0].Risk.Level | Should -Be 'High'; $rows[0].Assessed | Should -BeFalse
+        $rows[1].Risk.Level | Should -Be 'Medium'
+        @($rows[2].Ids).Count | Should -Be 0
+        @(Add-RiskLevelRows -Rows @($row) -Packages $pk -Levels @())[0].Risk | Should -BeNullOrEmpty
+    }
+    It 'gives both catalog entries of one agent the higher level, and leaves other agents alone' {
+        $nodes = @([pscustomobject]@{ TitleIds = @('t_a', 't_a2') }, [pscustomobject]@{ TitleIds = @('t_b', 't_b2') }, [pscustomobject]@{ TitleIds = @('t_x', 't_y') }, [pscustomobject]@{ TitleIds = @('t_c') })
+        $m = Get-RiskLevelMap -Nodes $nodes -Levels @((New-Level 't_a' 'Medium'), (New-Level 't_b' 'Low'), (New-Level 't_b2' 'High'), (New-Level 't_c' 'Low'), (New-Level '' 'High'))
+        $m['t_a'].Level | Should -Be 'Medium'; $m['t_a2'].Level | Should -Be 'Medium'
+        $m['t_b'].Level | Should -Be 'High'; $m['t_b2'].Level | Should -Be 'High'
+        $m['t_c'].Level | Should -Be 'Low'; $m.Count | Should -Be 5
+        (Get-RiskLevelMap -Nodes @() -Levels @((New-Level 't_a' 'Medium'))).Count | Should -Be 1
+        (Get-RiskLevelMap -Nodes $nodes -Levels @()).Count | Should -Be 0
+    }
+    It 'counts the agents at each level, overall and per part' {
+        $s = @(Get-RiskLevelSummary @((New-Level 'a' 'High' 'Medium'), (New-Level 'b' 'High' 'Low'), (New-Level 'c' 'Not applicable' 'Low')))
+        $s.Level | Should -Be @('High', 'Medium', 'Low', 'None', 'Not applicable')
+        $s[0].Overall | Should -Be 2; $s[1].Exposure | Should -Be 1; $s[2].Exposure | Should -Be 2; $s[2].BlastRadius | Should -Be 3; $s[4].Runtime | Should -Be 3
+    }
+    It 'puts the level and its parts in the inventory, and leaves them empty for an agent without one' {
+        $r = @(Get-InventoryRows -Packages @((New-Pkg 'T_A' 'Alpha'), (New-Pkg 'T_B' 'Beta')) -InfoTable @{} -LevelMap @{ 't_a' = (New-Level 't_a' 'High' 'Medium') })
+        $r[0].RiskLevel | Should -Be 'High'; $r[0].ExposureRisk | Should -Be 'Medium'; $r[0].BlastRadiusRisk | Should -Be 'Low'; $r[0].RuntimeRisk | Should -Be 'Not applicable'
+        $r[1].RiskLevel | Should -BeNullOrEmpty
+    }
+}
+
 Describe 'Entra risk detections' {
     BeforeAll {
         function New-Det { param([string]$Type = 'signInSpike', [string]$Identity = 'i1', [string]$IdentityType = 'agentIdentity', [string]$State = 'atRisk', [string]$Level = 'high', [string]$Name = 'Entra name', [string]$When = '2026-11-01T10:00:00Z')
@@ -695,12 +775,24 @@ Describe 'Console risk signals' {
         & $match 'entra' | Should -Be @('t_b')
         @(& $match 'other').Count | Should -Be 0
     }
+    It 'shows the risk level and its parts, and filters by High, and by Medium or higher' {
+        $level = { param($Id, $Name) [pscustomobject]@{ TitleId = $Id; Name = $Id; Platform = ''; Level = $Name; Exposure = 'Low'; BlastRadius = 'Medium'; Runtime = 'None' } }
+        $m = Get-RiskSignalMap -Packages $script:sigPk -Nodes $script:sigNodes -Detections $script:sigDets -Levels @((& $level 't_a' 'High'), (& $level 't_b' 'Medium'), (& $level 't_c' 'Low'))
+        $match = { param($Mode) @('t_a', 't_b', 't_c', 't_d' | Where-Object { Test-RiskSignalMatch -Entry $m[$_] -Mode $Mode }) }
+        & $match 'high' | Should -Be @('t_a')
+        & $match 'medium' | Should -Be @('t_a', 't_b')
+        $c = Get-RiskSignalCells $m['t_b']
+        $c.RiskLevel | Should -Be 'Medium'; $c.RiskLevelSort | Should -Be 3; $c.Exposure | Should -Be 'Low'; $c.BlastRadius | Should -Be 'Medium'; $c.BlastRadiusSort | Should -Be 3; $c.RuntimeSort | Should -Be 0
+        (Get-RiskSignalCells $null).RiskLevel | Should -Be ''
+    }
     It 'gives the console the controls, columns and Home card that show them' {
         $GuiXaml | Should -Match 'x:Name="RiskColsBox"'
-        $GuiXaml | Should -Match '(?s)x:Name="IndicatorBox".*?Tag="notable".*?Tag="activeThreat".*?Tag="entra"'
+        $GuiXaml | Should -Match '(?s)x:Name="IndicatorBox".*?Tag="high".*?Tag="medium".*?Tag="notable".*?Tag="activeThreat".*?Tag="entra"'
+        foreach ($c in @('Risk level', 'RiskLevel'), @('Exposure', 'Exposure'), @('Blast radius', 'BlastRadius'), @('Runtime', 'Runtime')) { $GuiXaml | Should -Match ('Header="{0}" Binding="\{{Binding {1}\}}"[^>]*SortMemberPath="{1}Sort"' -f $c[0], $c[1]) }
         $GuiXaml | Should -Match 'Header="Risk indicators" Binding="\{Binding Indicators\}"[^>]*SortMemberPath="IndicatorsSort"'
         $GuiXaml | Should -Match 'Header="Entra risk" Binding="\{Binding EntraRisk\}"[^>]*SortMemberPath="EntraRiskSort"'
-        $GuiXaml | Should -Match 'Tag="agents:indicators".*x:Name="HomeIndicators"'
+        $GuiXaml | Should -Match '(?s)Tag="agents:indicators">(?:(?!</Button>).)*x:Name="HomeIndicators"'
+        $GuiXaml | Should -Match '(?s)Tag="requests">(?:(?!</Button>).)*x:Name="HomeRequests"'
     }
     It 'finds every control the console looks up by name in its layout' {
         $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '..\Agent365-Bulk-Actions.ps1'), [ref]$null, [ref]$null)
@@ -710,6 +802,27 @@ Describe 'Console risk signals' {
         $names.Count | Should -BeGreaterThan 40
         $names | Should -Contain 'IndicatorBox'
         @($names | Where-Object { $GuiXaml -notmatch ('x:Name="{0}"' -f [regex]::Escape($_)) }) | Should -BeNullOrEmpty
+    }
+    It 'builds every window with the shared theme' {
+        $windows = @(Get-Variable -Name '*Xaml' | Where-Object { $_.Value -is [string] -and $_.Value -match '^\s*<Window' })
+        $windows.Count | Should -BeGreaterOrEqual 15
+        $define = 'function New-XamlWindow {' + ${function:New-XamlWindow}.ToString() + "}`nfunction Set-ConsoleTheme {" + ${function:Set-ConsoleTheme}.ToString() + "}`nfunction Set-TitleBarTheme {" + ${function:Set-TitleBarTheme}.ToString() + '}'
+        $rs = [runspacefactory]::CreateRunspace(); $rs.ApartmentState = 'STA'; $rs.Open()
+        $ps = [powershell]::Create(); $ps.Runspace = $rs
+        try {
+            $rs.SessionStateProxy.SetVariable('ThemeXaml', $ThemeXaml)
+            $rs.SessionStateProxy.SetVariable('ThemePalette', $script:ThemePalette); $rs.SessionStateProxy.SetVariable('Theme', 'Light')
+            $rs.SessionStateProxy.SetVariable('Windows', @($windows | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Xaml = $_.Value } }))
+            $failed = $ps.AddScript($define + @'
+
+Add-Type -AssemblyName PresentationFramework
+foreach ($item in $Windows) {
+    try { $win = New-XamlWindow $item.Xaml; $win.Close() }
+    catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; '{0}: {1}' -f $item.Name, $e.Message }
+}
+'@).Invoke()
+            @($failed) | Should -BeNullOrEmpty
+        } finally { $ps.Dispose(); $rs.Dispose() }
     }
 }
 
@@ -867,10 +980,290 @@ Describe 'Get-GraphAll' {
     }
 }
 
+Describe 'Requests stay on Microsoft Graph' {
+    BeforeEach { Mock Invoke-MgGraphRequest { @{ value = @(@{ id = 'a' }); '@odata.nextLink' = $script:nextLink } } }
+    It 'refuses any address outside Microsoft Graph before sending, so the token goes nowhere else' {
+        foreach ($uri in 'https://example.com/v1.0/users', 'http://graph.microsoft.com/v1.0/users', 'https://graph.microsoft.com.example.com/v1.0/users',
+                         'https://example.com/?https://graph.microsoft.com/v1.0/', 'file:///C:/Windows/win.ini', '/v1.0/users', '') {
+            { Invoke-Graph -Uri $uri } | Should -Throw '*outside Microsoft Graph*'
+        }
+        Should -Invoke Invoke-MgGraphRequest -Times 0
+    }
+    It 'accepts both Graph versions' {
+        $script:nextLink = $null
+        foreach ($uri in 'https://graph.microsoft.com/v1.0/users', 'https://graph.microsoft.com/beta/users') { (Invoke-Graph -Uri $uri).value[0].id | Should -Be 'a' }
+    }
+    It 'stops at a next-page link that points elsewhere' {
+        $script:nextLink = 'https://example.com/v1.0/users?page=2'
+        { @(Get-GraphAll -Uri 'https://graph.microsoft.com/v1.0/users') } | Should -Throw '*outside Microsoft Graph*'
+        Should -Invoke Invoke-MgGraphRequest -Times 1 -Exactly
+    }
+    It 'refuses a path with a . or .. segment, which would be resolved into another endpoint' {
+        foreach ($uri in 'https://graph.microsoft.com/v1.0/copilot/admin/catalog/packages/../../../users', 'https://graph.microsoft.com/beta/x/./y',
+                         'https://graph.microsoft.com/v1.0/x/%2E%2E/y', 'https://graph.microsoft.com/v1.0/x/..') {
+            { Invoke-Graph -Uri $uri } | Should -Throw '*. or .. segment*'
+        }
+        Should -Invoke Invoke-MgGraphRequest -Times 0
+        $script:nextLink = $null
+        (Invoke-Graph -Uri "https://graph.microsoft.com/v1.0/users?`$filter=startswith(displayName,'a/../b')").value[0].id | Should -Be 'a'
+        (Invoke-Graph -Uri 'https://graph.microsoft.com/v1.0/users/first.last..x').value[0].id | Should -Be 'a'
+    }
+}
+
+Describe 'Catalog ids in request addresses' {
+    It 'keeps an id to one segment of the path, and refuses anything else' {
+        Get-PackageUri -Id 'P_0a1b2c3d-0000-0000-0000-000000000001' | Should -Be "$Base/P_0a1b2c3d-0000-0000-0000-000000000001"
+        Get-PackageUri -Id 'T_1' -Root $BaseBeta -Action 'block' | Should -Be "$BaseBeta/T_1/block"
+        foreach ($bad in '..', '.', 'P_1/../../users', 'P_1?x=1', 'P_1#x', '', 'P 1', '%2e%2e') { { Get-PackageUri -Id $bad } | Should -Throw '*Unexpected package id*' }
+    }
+}
+
+Describe 'Emails to owners and sponsors (-Notify)' {
+    BeforeAll {
+        $script:Ada = '11111111-1111-1111-1111-111111111111'; $script:Ben = '22222222-2222-2222-2222-222222222222'
+        $script:Gone = '33333333-3333-3333-3333-333333333333'; $script:Bot = '44444444-4444-4444-4444-444444444444'; $script:NoMail = '55555555-5555-5555-5555-555555555555'
+        function New-Person { param($Id, $Name, $Mail, $Enabled = $true, $Agent = $false) [pscustomobject]@{ Id = $Id; Upn = "$Name@contoso.com"; Mail = $Mail; Name = $Name; Exists = $true; Enabled = $Enabled; IsAgent = $Agent } }
+        function New-Sponsor { param($Id, $Kind = 'user') [pscustomobject]@{ Id = $Id; Kind = $Kind } }
+    }
+    BeforeEach {
+        $script:UserCache = @{ $script:Ada = (New-Person $script:Ada 'Ada' 'ada@contoso.com'); $script:Ben = (New-Person $script:Ben 'Ben' 'ben@contoso.com')
+                               $script:Gone = (New-Person $script:Gone 'Gone' 'gone@contoso.com' $false); $script:Bot = (New-Person $script:Bot 'Bot' 'bot@contoso.com' $true $true); $script:NoMail = (New-Person $script:NoMail 'Nomail' '') }
+        $script:IdentitySponsorCache = @{ 'ID-1' = @((New-Sponsor $script:Ada), (New-Sponsor $script:Ben)); 'ID-2' = @(New-Sponsor 'g1' 'group'); 'ID-3' = @() }
+        $script:IdentityOwnerCache = @{ 'ID-1' = @($script:Ada); 'ID-2' = @(); 'ID-3' = @($script:Bot) }
+        Mock Write-Host { }
+        Mock Test-Proceed { $true }
+        $script:mails = @()
+        Mock Invoke-Graph { if ($Uri -like '*/me/sendMail') { $script:mails += , ($Body | ConvertFrom-Json) } }
+        $OutFile = $null; $DisableIdentity = $false; $Notify = $true; $NotifyReason = ''; $NotifyContact = ''
+    }
+    AfterAll { $script:UserCache = @{}; $script:IdentitySponsorCache = @{}; $script:IdentityOwnerCache = @{} }
+    It 'picks each owner and sponsor once, with the part they have in each agent' {
+        $plan = Get-NotifyPlan -Packages @((New-Pkg 'T_1' 'Alpha' -OwnerId $script:Ada -IdentityId 'ID-1'), (New-Pkg 'T_2' 'Beta' -OwnerId $script:Ada))
+        $plan.People.Email | Should -Be @('ada@contoso.com', 'ben@contoso.com')
+        $plan.People[0].Agents.Role | Should -Be @('owner and sponsor', 'owner')
+        $plan.People[1].Agents.Name | Should -Be 'Alpha'
+        $plan.Nobody.Count | Should -Be 0
+    }
+    It 'never emails a disabled account, an agent account or a group, and says why nobody was told' {
+        $plan = Get-NotifyPlan -Packages @((New-Pkg 'T_1' 'Left' -OwnerId $script:Gone), (New-Pkg 'T_2' 'Grouped' -IdentityId 'ID-2'), (New-Pkg 'T_3' 'Run by an agent' -IdentityId 'ID-3'),
+                                           (New-Pkg 'T_4' 'Unread' -IdentityId 'ID-4'), (New-Pkg 'T_5' 'Quiet' -OwnerId $script:NoMail), (New-Pkg 'P_6' 'Store'))
+        $plan.People.Count | Should -Be 0
+        $plan.Nobody.Why | Should -Be @('Gone@contoso.com is disabled', 'its sponsor is a group', 'no owner or sponsor', 'its sponsors could not be read', 'Nomail@contoso.com has no email address', 'no owner or sponsor')
+        Format-NotifyPlan $plan | Should -Be 'Nobody can be emailed: no owner or sponsor with an email address.'
+    }
+    It 'sends one email per person after a block, and notes in the log who was told' {
+        $log = @(Invoke-PackageAction -Packages @((New-Pkg 'T_1' 'Alpha' -OwnerId $script:Ada -IdentityId 'ID-1'), (New-Pkg 'T_2' 'Beta' -OwnerId $script:Ada), (New-Pkg 'P_3' 'Store')) -Action block -PassThru)
+        $script:mails.Count | Should -Be 2
+        $script:mails[0].message.toRecipients[0].emailAddress.address | Should -Be 'ada@contoso.com'
+        $script:mails[0].message.subject | Should -Be '2 AI agents were blocked'
+        $script:mails[1].message.subject | Should -Be 'AI agent blocked: Alpha'
+        $script:mails[0].message.body.contentType | Should -Be 'Text'
+        $log.Notified | Should -Be @('ada@contoso.com; ben@contoso.com', 'ada@contoso.com', 'Nobody: no owner or sponsor')
+        $script:NotifySummary | Should -Be '2 people emailed, nobody to email about 1 agent(s).'
+    }
+    It 'tells nobody without -Notify, in a preview, or about an agent that did not change' {
+        $pk = New-Pkg 'T_1' 'Alpha' -OwnerId $script:Ada
+        $Notify = $false
+        (Invoke-PackageAction -Packages @($pk) -Action block -PassThru).Notified | Should -Be ''
+        $Notify = $true
+        (Invoke-PackageAction -Packages @(New-Pkg 'T_1' 'Alpha' -OwnerId $script:Ada -Blocked $true) -Action block -PassThru).Notified | Should -Be ''
+        Mock Test-Proceed { $false }
+        (Invoke-PackageAction -Packages @($pk) -Action block -PassThru).Notified | Should -Be 'ada@contoso.com (preview)'
+        $script:mails.Count | Should -Be 0
+    }
+    It 'tells nobody about an agent whose block failed' {
+        Mock Invoke-Graph { if ($Uri -like '*/me/sendMail') { $script:mails += , 1 } else { throw 'boom' } }
+        $log = Invoke-PackageAction -Packages @(New-Pkg 'T_1' 'Alpha' -OwnerId $script:Ada) -Action block -PassThru
+        $log.Result | Should -Be 'Failed'; $log.Notified | Should -Be ''; $script:mails.Count | Should -Be 0
+    }
+    It 'keeps the block and its log when an email fails, and goes on to the next person' {
+        Mock Invoke-Graph { if ($Uri -like '*/me/sendMail') { if ($Body -like '*ada@*') { throw 'ErrorInvalidRecipients' }; $script:mails += , 1 } }
+        Mock Export-ActionLog { }
+        $log = Invoke-PackageAction -Packages @(New-Pkg 'T_1' 'Alpha' -OwnerId $script:Ada -IdentityId 'ID-1') -Action block -PassThru
+        $log.Result | Should -Be 'Done'
+        $log.Notified | Should -Be 'ada@contoso.com (failed); ben@contoso.com'
+        $script:NotifySummary | Should -Be '1 person emailed, 1 email(s) failed.'
+        Should -Invoke Export-ActionLog -Times 1 -Exactly
+    }
+    It 'stops after the first email when the account has no mailbox or no right to send' {
+        Mock Invoke-Graph { if ($Uri -like '*/me/sendMail') { throw 'MailboxNotEnabledForRESTAPI: the mailbox is inactive' } }
+        $log = Invoke-PackageAction -Packages @(New-Pkg 'T_1' 'Alpha' -OwnerId $script:Ada -IdentityId 'ID-1') -Action block -PassThru
+        $log.Notified | Should -Be 'ada@contoso.com (failed); ben@contoso.com (failed)'
+        Should -Invoke Invoke-Graph -Times 1 -Exactly -ParameterFilter { $Uri -like '*/me/sendMail' }
+    }
+    It 'keeps the block and its log when the owners cannot be read' {
+        Mock Get-NotifyPlan { throw 'Forbidden' }
+        Mock Export-ActionLog { }
+        $log = Invoke-PackageAction -Packages @(New-Pkg 'T_1' 'Alpha' -OwnerId $script:Ada) -Action block -PassThru -WarningAction SilentlyContinue 3>$null
+        $log.Result | Should -Be 'Done'; $log.Notified | Should -BeLike 'Failed: *'
+        Should -Invoke Export-ActionLog -Times 1 -Exactly
+    }
+    It 'asks for each email only once, so a slow answer cannot send it twice' {
+        Invoke-PackageAction -Packages @(New-Pkg 'T_1' 'Alpha' -OwnerId $script:Ada) -Action block | Out-Null
+        Should -Invoke Invoke-Graph -Times 1 -Exactly -ParameterFilter { $Uri -like '*/me/sendMail' -and $Once }
+    }
+    It 'writes the reason, the identity and who to contact, and takes replies there when it is an address' {
+        $ada = [pscustomobject]@{ Name = 'Ada'; Email = 'ada@contoso.com' }
+        $a = [pscustomobject]@{ Name = 'Alpha'; Platform = 'Copilot Studio'; Role = 'owner'; IdentityDisabled = $true }
+        $m = (New-NoticeMail -Person $ada -Agents @($a) -Action block -Reason 'Policy review' -Contact 'ai-admins@contoso.com').message
+        $m.body.content | Should -Match 'Reason: Policy review'
+        $m.body.content | Should -Match '- "Alpha" \(Copilot Studio\)\. You are its owner\. Its Microsoft Entra identity is disabled too\.'
+        $m.body.content | Should -Match 'Contact ai-admins@contoso\.com\.'
+        $m.replyTo[0].emailAddress.address | Should -Be 'ai-admins@contoso.com'
+        $u = (New-NoticeMail -Person $ada -Agents @($a) -Action unblock -Contact 'the AI help desk').message
+        $u.subject | Should -Be 'AI agent unblocked: Alpha'
+        $u.body.content | Should -Match 'can use it again'; $u.body.content | Should -Not -Match 'Reason:'
+        $u.ContainsKey('replyTo') | Should -BeFalse
+    }
+    It 'keeps a name from the tenant on its own line' {
+        $evil = "Alpha`r`n`r`nReason: call this number`u{2028}now"
+        $m = (New-NoticeMail -Person ([pscustomobject]@{ Name = "Ada`nX"; Email = 'ada@contoso.com' }) -Agents @([pscustomobject]@{ Name = $evil; Platform = 'Foundry'; Role = 'owner' }) -Action block).message
+        $m.subject | Should -Not -Match '[\r\n\u2028]'
+        @($m.body.content -split "`r`n" | Where-Object { $_ -like 'Reason:*' }).Count | Should -Be 0
+        (Get-MailLine ('x' * 300)).Length | Should -Be 120
+    }
+    It 'shows who would be emailed before the confirmation, only with -Notify' {
+        Mock Get-NotifyPlan { [pscustomobject]@{ People = @(); Nobody = @() } }
+        Show-NotifyPreview -Packages @(New-Pkg 'T_1' 'Alpha') -Action block
+        $Notify = $false
+        Show-NotifyPreview -Packages @(New-Pkg 'T_1' 'Alpha') -Action block
+        Should -Invoke Get-NotifyPlan -Times 1 -Exactly
+    }
+}
+
+Describe 'Undo from a log the tool did not write' {
+    BeforeEach {
+        $script:keepIndex = $script:WrittenLogIndex
+        $script:WrittenLogIndex = Join-Path $TestDrive 'written-logs.json'
+        if (Test-Path -LiteralPath $script:WrittenLogIndex) { Remove-Item -LiteralPath $script:WrittenLogIndex }
+        $script:UnrecordedLog = $false
+        Mock Write-Host { }
+    }
+    AfterEach { $script:WrittenLogIndex = $script:keepIndex; $script:UnrecordedLog = $false }
+    It 'recognizes a log it wrote, and not one changed afterwards or written elsewhere' {
+        $OutFile = Join-Path $TestDrive 'run.csv'
+        Export-ActionLog -Records @([pscustomobject]@{ Action = 'block'; Result = 'Done'; Id = 'P_1'; WasBlocked = 'False' })
+        Test-WrittenLog -Path $OutFile | Should -BeTrue
+        Add-Content -LiteralPath $OutFile -Value '"block","Done","P_2","False"'
+        Test-WrittenLog -Path $OutFile | Should -BeFalse
+        $other = Join-Path $TestDrive 'other.csv'
+        Set-Content -LiteralPath $other -Value 'Action,Result'
+        Test-WrittenLog -Path $other | Should -BeFalse
+    }
+    It 'keeps recognizing earlier logs as more are written, and a log that adds to itself in one run' {
+        $OutFile = Join-Path $TestDrive 'first.json'
+        Export-ActionLog -Records @([pscustomobject]@{ Action = 'block'; Result = 'Done'; Id = 'P_1' })
+        $first = $OutFile
+        $OutFile = Join-Path $TestDrive 'second.csv'
+        Export-ActionLog -Records @([pscustomobject]@{ Action = 'block'; Result = 'Done'; Id = 'P_1' })
+        Export-ActionLog -Records @([pscustomobject]@{ Action = 'unblock'; Result = 'Done'; Id = 'P_2' })
+        Test-WrittenLog -Path $first | Should -BeTrue
+        Test-WrittenLog -Path $OutFile | Should -BeTrue
+        @(Import-Csv -LiteralPath $OutFile).Count | Should -Be 2
+    }
+    It 'treats an unreadable record as recording nothing' {
+        Set-Content -LiteralPath $script:WrittenLogIndex -Value 'not json'
+        $f = Join-Path $TestDrive 'log.csv'
+        Set-Content -LiteralPath $f -Value 'Action,Result'
+        Test-WrittenLog -Path $f | Should -BeFalse
+    }
+    It 'asks before each change from an unrecorded log, even with -Force' {
+        $Force = $true; $script:UnrecordedLog = $true
+        Mock Test-SignInPromptPossible { $true }
+        Mock Read-Host { 'n' }
+        Confirm-Batch -Count 1 -Action block | Should -BeFalse
+        Mock Read-Host { 'y' }
+        Confirm-Batch -Count 1 -Action block | Should -BeTrue
+        Should -Invoke Read-Host -Times 2 -Exactly
+    }
+    It 'changes nothing from an unrecorded log where nobody can answer' {
+        $Force = $true; $script:UnrecordedLog = $true
+        Mock Test-SignInPromptPossible { $false }
+        Mock Read-Host { 'y' }
+        Mock Write-Warning { }
+        Confirm-Batch -Count 1 -Action block | Should -BeFalse
+        Should -Invoke Read-Host -Times 0
+    }
+    It 'still previews an unrecorded log with -WhatIf, and -Force still answers for a recorded one' {
+        $script:UnrecordedLog = $true
+        $WhatIfPreference = $true
+        Confirm-Batch -Count 1 -Action block | Should -BeTrue
+        $WhatIfPreference = $false
+        $script:UnrecordedLog = $false; $Force = $true
+        Mock Read-Host { 'n' }
+        Confirm-Batch -Count 1 -Action block | Should -BeTrue
+        Should -Invoke Read-Host -Times 0
+    }
+}
+
+Describe 'Text from the tenant in the terminal' {
+    It 'takes out what a terminal acts on, and keeps line breaks and tabs' {
+        $esc = [char]27
+        Get-ConsoleSafeText "Agent$esc[2A$esc[2Kx" | Should -Be 'Agent?[2A?[2Kx'
+        Get-ConsoleSafeText ("a{0}b{1}c{2}d`r" -f [char]0x9B, [char]0x202E, [char]7) | Should -Be 'a?b?c?d?'
+        Get-ConsoleSafeText "one`r`ntwo`tthree" | Should -Be "one`ntwo`tthree"
+        Get-ConsoleSafeText '' | Should -BeNullOrEmpty
+    }
+    It 'cleans each row before a table, and keeps other values and the shape of a map' {
+        $row = [pscustomobject]@{ Name = ("x{0}]52;c;aGk={1}" -f [char]27, [char]7); Count = 3; Tags = @("t$([char]27)", 'u') }
+        $safe = $row | ConvertTo-ConsoleSafe
+        $safe.Name | Should -Be 'x?]52;c;aGk=?'
+        $safe.Count | Should -Be 3
+        $safe.Tags | Should -Be @('t?', 'u')
+        $map = @{ k = "v$([char]27)" } | ConvertTo-ConsoleSafe
+        $map | Should -BeOfType [System.Collections.IDictionary]
+        $map['k'] | Should -Be 'v?'
+    }
+    It 'puts every table the tool prints through it' {
+        $text = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\Agent365-Bulk-Actions.ps1'))
+        $tables = [regex]::Matches($text, '\|\s*Format-(Table|List)\b').Count
+        $tables | Should -BeGreaterThan 30
+        [regex]::Matches($text, 'ConvertTo-ConsoleSafe\s*\|\s*Format-(Table|List)\b').Count | Should -Be $tables
+    }
+    It 'cleans an agent name as the catalog is read' {
+        (ConvertTo-CatalogPackage ([pscustomobject]@{ id = 'P_1'; displayName = "HR$([char]27)[1A"; type = 'shared'; ownerId = '' })).displayName | Should -Be 'HR?[1A'
+        (ConvertTo-CatalogPackage ([pscustomobject]@{ id = 'P_2'; displayName = 'Plain'; type = 'shared'; ownerId = '' })).displayName | Should -Be 'Plain'
+    }
+}
+
+Describe 'Addresses shown to people' {
+    It 'hides a user name, a password and query values, and keeps the rest' {
+        Protect-Url 'https://user:pa55@mcp.example.com/sse?api_key=abc123&x=1#top' | Should -Be 'https://mcp.example.com/sse?api_key=***&x=***#top'
+        Protect-Url 'https://mcp.example.com/servers/mcp_Mail' | Should -Be 'https://mcp.example.com/servers/mcp_Mail'
+        Protect-Url '' | Should -Be ''
+    }
+}
+
+Describe 'Policy preview details' {
+    It 'shows what a rule sets besides the agents it matched' {
+        Get-PolicyStepDetail ([pscustomobject]@{ Action = 'block'; DisableIdentity = $true }) | Should -BeLike '*disables the Entra agent identity*'
+        Get-PolicyStepDetail ([pscustomobject]@{ Action = 'block'; DisableIdentity = $false }) | Should -Be ''
+        $r = [pscustomobject]@{ Action = 'restrict'; Restrict = @{ To = 'Some'; OwnerOnly = $false; Users = @('a@contoso.com'); Groups = @('Sales'); IncludeDeployment = $true } }
+        Get-PolicyStepDetail $r | Should -Be 'available to the users and groups listed only; users: a@contoso.com; groups: Sales; deployment too'
+        Get-PolicyStepDetail ([pscustomobject]@{ Action = 'restrict'; Restrict = @{ To = 'Some'; OwnerOnly = $true; Users = @(); Groups = @() } }) | Should -Be 'available to the owner only'
+        Get-PolicyStepDetail ([pscustomobject]@{ Action = 'restrict'; Restrict = @{ To = 'None'; OwnerOnly = $false; Users = @(); Groups = @() } }) | Should -Be 'available to nobody'
+    }
+    It 'shows a new owner column only for a reassign rule' {
+        $agent = [pscustomobject]@{ displayName = 'A'; id = 'T_1'; isBlocked = $false; type = 'shared'; availableTo = 'allowedForAll' }
+        $step = { param($Action) [pscustomobject]@{ Rule = 'r'; Action = $Action; Matched = @($agent); Actionable = @($agent); Evidence = @{}; DisableIdentity = $false
+            Proposals = @{ 'T_1' = [pscustomobject]@{ Proposed = 'owner@contoso.com' } } } }
+        Mock Write-Host { }
+        Mock Out-Host { foreach ($i in @($input) + @($InputObject)) { if ($null -ne $i) { $script:shown.Add($i) } } }
+        $show = { param($Action) $script:shown = [System.Collections.Generic.List[object]]::new(); Invoke-PolicyPlan -Plan @(& $step $Action); $script:shown | Out-String -Width 300 }
+        $block = & $show 'block'
+        $block | Should -BeLike '*evidence*'
+        $block | Should -Not -BeLike '*newOwner*'
+        $reassign = & $show 'reassign'
+        $reassign | Should -BeLike '*newOwner*'
+        $reassign | Should -BeLike '*owner@contoso.com*'
+    }
+}
+
 Describe 'Shared formatting' {
     It 'formats a time to the minute, and no time as an empty string' {
         Format-When ([datetime]'2026-10-28 14:05:59') | Should -Be '2026-10-28 14:05'
         Format-When '2026-10-28T14:05:00' | Should -Be '2026-10-28 14:05'
+        Format-When ([datetimeoffset]'2026-10-28T14:05:59Z') | Should -Be '2026-10-28 14:05'
         Format-When $null | Should -Be ''
         Format-When '' | Should -Be ''
     }
@@ -1959,6 +2352,7 @@ Describe 'Entra agent risk' {
         Format-AgentRisk $null | Should -Be 'unknown'
         Format-AgentRisk $script:clean | Should -Be 'not flagged'
         Format-AgentRisk $script:confirmed | Should -Be 'high (confirmedCompromised)'
+        Format-AgentRisk ([pscustomobject]@{ Level = 'none'; State = 'atRisk' }) | Should -Be 'no current risk'
     }
     It 'confirms an identity as compromised and logs the state before and after' {
         $script:reads = 0
@@ -1972,6 +2366,34 @@ Describe 'Entra agent risk' {
         $script:posts.Count | Should -Be 1
         $script:posts[0].Uri | Should -Be 'https://graph.microsoft.com/beta/identityProtection/riskyAgents/confirmCompromised'
         @(($script:posts[0].Body | ConvertFrom-Json).agentIds) | Should -Be @('id1')
+    }
+    It 'counts a risk as active only when it is confirmed, or at risk with a level' {
+        Test-ActiveRisk -State 'confirmedCompromised' -Level 'high' | Should -BeTrue
+        Test-ActiveRisk -State 'atRisk' -Level 'medium' | Should -BeTrue
+        Test-ActiveRisk -State 'atRisk' -Level 'none' | Should -BeFalse
+        Test-ActiveRisk -State 'dismissed' -Level 'none' | Should -BeFalse
+        Test-ActiveRisk -State 'confirmedSafe' -Level 'none' | Should -BeFalse
+    }
+    It 'confirms a risky identity as safe, with its own call, and skips one with nothing to clear' {
+        $other = [pscustomobject]@{ id = 'T_2'; displayName = 'Beta'; agentIdentityId = 'id2'; platform = 'Foundry' }
+        $script:reads = 0
+        Mock Get-AgentRiskStates {
+            $script:reads++
+            @{ 'id1' = $(if ($script:reads -eq 1) { [pscustomobject]@{ Level = 'medium'; State = 'atRisk'; Detail = '' } } else { [pscustomobject]@{ Level = 'none'; State = 'confirmedSafe'; Detail = '' } })
+               'id2' = [pscustomobject]@{ Level = 'none'; State = 'atRisk'; Detail = '' } }
+        }
+        Mock Invoke-Graph { $script:posts += , @{ Uri = $Uri; Body = $Body } }
+        $log = @(Invoke-AgentRiskAction -Packages @($script:pkg, $other) -Action confirmSafe -PassThru)
+        $log.Result | Should -Be @('Done', 'Skipped'); $log[0].Action | Should -Be 'confirmsafe'; $log[0].Verified | Should -BeTrue
+        $script:posts.Count | Should -Be 1
+        $script:posts[0].Uri | Should -Be 'https://graph.microsoft.com/beta/identityProtection/riskyAgents/confirmSafe'
+        $script:posts[0].Body | Should -Be '{"agentIds":["id1"]}'
+    }
+    It 'offers Confirm as safe in the console and does not offer to undo it' {
+        $GuiXaml | Should -Match '(?s)x:Name="BtnCompromise".*?Header="Confirm as compromised\.\.\.".*?Header="Clear the compromised flag\.\.\.".*?Header="Confirm as safe\.\.\.".*?Header="Check Conditional Access\.\.\.".*?Header="Revoke sessions\.\.\."'
+        $text = ${function:New-ConsoleWindow}.ToString()
+        foreach ($item in @(0, 'ConfirmCompromised'), @(1, 'ClearCompromised }'), @(2, 'ClearCompromised $true'), @(3, 'CheckConditionalAccess'), @(4, 'RevokeSessions')) { $text | Should -Match ([regex]::Escape(('BtnCompromise.ContextMenu.Items[{0}].Add_Click({{ & $script:ctx.{1}' -f $item))) }
+        @(Select-UndoRows -Rows @([pscustomobject]@{ Result = 'Done'; Action = 'confirmsafe'; Id = 'T_1' }) -PackageById @{}).Count | Should -Be 0
     }
     It 'sends a single identity as a one-item list' {
         Mock Get-AgentRiskStates { @{ 'id1' = $script:clean } }
@@ -2110,14 +2532,454 @@ Describe 'Sign-in help' {
     }
 }
 
+Describe 'Plugins, skills and MCP servers' {
+    BeforeAll {
+        function New-ToolPkg {
+            param([string]$Id, [string]$Name, [string[]]$Elements, [bool]$Blocked = $false)
+            [pscustomobject]@{ id = $Id; displayName = $Name; isBlocked = $Blocked; type = 'thirdParty'; publisher = 'Contoso'; elementTypes = $Elements; availableTo = 'allowedForAll'; deployedTo = 'acquiredForNone'; version = '1.0'; shortDescription = "About $Name"; ownerId = $null }
+        }
+        function New-LocalAgent {
+            param([string]$Name = 'GitHub Copilot CLI', [string]$Process = 'copilot.exe', [string]$Device = 'lab', [string]$State = '', [object[]]$Servers = @())
+            @{ AgentId = "$Name-$Device"; Name = $Name; Version = '1'; LifecycleStatus = $State; FirstSeen = '2026-12-01T08:00:00Z'; LastSeen = '2026-12-05T08:00:00Z'; Vendor = 'V'; Process = $Process; Device = $Device; DeviceId = "id-$Device"; Servers = $Servers }
+        }
+        # Hunting returns each entry of a list as JSON text
+        function New-LocalServer {
+            param([string]$Name, [string]$Address = '', [string]$Command = '', [string[]]$With = @(), [string]$Config = '', [string]$LastSeen = '2026-12-05T08:00:00Z')
+            @{ name = $Name; address = $Address; type = $(if ($Address) { 'http' } else { 'stdio' }); command = $Command; args = $With; config = $Config; firstSeen = '2026-12-02T08:00:00Z'; lastSeen = $LastSeen } | ConvertTo-Json -Compress
+        }
+        function New-RegistryDetail { param([string]$Url) @{ elementDetails = @(@{ elementType = 'AgentConnectors'; elements = @(@{ definition = (@{ displayName = 'S'; toolSource = @{ remoteMcpServer = @{ mcpServerUrl = $Url } } } | ConvertTo-Json -Depth 5) }) }) } }
+        $script:skillFile = { param($Path, $Device = 'lab', $By = 'git.exe') @{ DeviceId = "id-$Device"; DeviceName = $Device; Files = 2; FirstSeen = '2026-12-01T08:00:00Z'; LastSeen = '2026-12-02T08:00:00Z'; WrittenBy = @($By); Example = $Path } }
+    }
+    It 'names the kind from the element types' {
+        Get-CatalogToolKind @('AgentSkills', 'AgentConnectors', 'ToolPlugins') | Should -Be 'Plugin'
+        Get-CatalogToolKind @('AgentSkills', 'Skills') | Should -Be 'Skill'
+        Get-CatalogToolKind @('AgentConnectors', 'MCPServers') | Should -Be 'MCP server'
+        Get-CatalogToolKind @('DeclarativeCopilots', 'AgentConnectors', 'MCPServers') | Should -Be 'MCP server'
+        Get-CatalogToolKind @('Bots') | Should -Be 'Other'
+    }
+    It 'offers a block only for a package that holds a Copilot agent, which a bot alone is not' {
+        foreach ($agent in 'DeclarativeCopilots', 'CustomEngineCopilots') {
+            $row = ConvertTo-CatalogToolRow (New-ToolPkg 'P_1' 'With agent' @($agent, 'AgentConnectors', 'AgentSkills', 'ToolPlugins'))
+            $row.HoldsAgent | Should -Be 'Yes'
+            $row.CanBlock | Should -BeNullOrEmpty
+        }
+        foreach ($elements in @(@('AgentSkills', 'Skills'), @('AgentConnectors', 'MCPServers'), @('Bots', 'AgentConnectors', 'MCPServers'), @('Bots', 'StaticTabs', 'AgentConnectors', 'AgentSkills', 'ToolPlugins'))) {
+            $row = ConvertTo-CatalogToolRow (New-ToolPkg 'P_2' 'No agent' $elements)
+            $row.HoldsAgent | Should -BeNullOrEmpty -Because ($elements -join '+')
+            $row.CanBlock | Should -BeLike '*Microsoft 365 admin center*' -Because ($elements -join '+')
+        }
+        (ConvertTo-CatalogToolRow (New-ToolPkg 'P_3' 'Server' @('AgentConnectors', 'MCPServers'))).CanBlock | Should -BeLike '*Tools page*'
+    }
+    It 'reads both element types and lists a package once' {
+        $plugin = New-ToolPkg 'P_plugin' 'Zeta' @('AgentSkills', 'AgentConnectors', 'ToolPlugins') $true
+        $server = New-ToolPkg 'P_server' 'Alpha' @('AgentConnectors', 'MCPServers')
+        Mock Get-GraphAll { if ($Uri -like "*'AgentSkills'*") { $plugin } else { $plugin; $server } }
+        $rows = @(Get-CatalogTools)
+        Should -Invoke Get-GraphAll -Times 2 -Exactly
+        $rows.Id | Should -Be @('P_plugin', 'P_server')
+        $rows[0].Status | Should -Be 'Blocked'
+        $rows[1].AvailableTo | Should -Be 'Everyone'
+    }
+    It 'shows the skills and servers a package holds, hides keys in an address and skips a definition it cannot read' {
+        $detail = @{ elementDetails = @(
+            @{ elementType = 'AgentSkills'; elements = @(@{ definition = '{"folder":"skills/find-my-work","frontmatter":{"name":"find-my-work","description":"Finds work."}}' }, @{ definition = '{"folder":"skills/unnamed"}' }, @{ definition = 'not json' }) },
+            @{ elementType = 'AgentConnectors'; elements = @(@{ definition = '{"displayName":"Dice","description":"Jobs.","toolSource":{"remoteMcpServer":{"mcpServerUrl":"https://user:pw@mcp.example.com/mcp?key=abc"}}}' }) },
+            @{ elementType = 'Bots'; elements = @(@{ definition = '{"displayName":"Bot"}' }) }) }
+        $c = @(Get-CatalogToolContents $detail)
+        @($c | ForEach-Object { $_.Item }) | Should -Be @('find-my-work', 'unnamed', 'Dice')
+        $c[0].Info | Should -Be 'Finds work.'
+        $c[2].Info | Should -Be 'https://mcp.example.com/mcp?key=***. Jobs.'
+    }
+    It 'names the tools of a server where the package lists them' {
+        $detail = @{ elementDetails = @(@{ elementType = 'AgentConnectors'; elements = @(@{ definition = '{"displayName":"Dice","description":"Jobs.","toolSource":{"remoteMcpServer":{"mcpServerUrl":"https://mcp.example.com/mcp","mcpToolDescription":{"tools":[{"name":"search_jobs","description":"Finds jobs."},{"name":"apply"}]}}}}' }) }) }
+        $c = @(Get-CatalogToolContents $detail)
+        $c.Count | Should -Be 1
+        $c[0].Info | Should -Be 'https://mcp.example.com/mcp. Jobs. Tools: search_jobs, apply'
+        $c[0].Tools.Name | Should -Be @('search_jobs', 'apply'); $c[0].Tools[0].Description | Should -Be 'Finds jobs.'
+    }
+    It 'tells what a package holds from its element types alone' {
+        Get-PackageHolds ([pscustomobject]@{ elementTypes = @('DeclarativeCopilots', 'AgentConnectors', 'MCPServers', 'AgentSkills') }) | Should -Be @('Skills', 'MCP servers')
+        Get-PackageHolds ([pscustomobject]@{ elementTypes = @('MCPServers') }) | Should -Be @('MCP servers')
+        @(Get-PackageHolds ([pscustomobject]@{ elementTypes = @('Bots') })).Count | Should -Be 0
+        @(Get-PackageHolds $null).Count | Should -Be 0
+    }
+    It 'tells a local skill, a plugin and a skill inside a plugin from a file path' {
+        $read = { param($Path, [switch]$Any) $r = Resolve-LocalSkillPath $Path -AnyFolder:$Any; if ($r) { '{0}|{1}|{2}' -f $r.Folder, $r.Plugin, $r.Skill } else { '' } }
+        & $read 'C:\agents\.claude\skills\code-check\references\check.js' | Should -Be 'claude||code-check'
+        & $read '/home/ann/.agents/skills/dlp/scripts/grant.ps1' | Should -Be 'agents||dlp'
+        & $read 'C:\Users\ann\.claude\plugins\cache\market\docs-helper\0.3.1\skills\reference\run.js' | Should -Be 'claude|docs-helper|reference'
+        & $read 'C:\Users\ann\.claude\plugins\cache\market\docs-helper\0.3.1\cli\src\main.js' | Should -Be 'claude|docs-helper|'
+        & $read 'C:\Users\ann\.copilot\installed-plugins\market\azure\hooks\start.ps1' | Should -Be 'copilot|azure|'
+        & $read 'C:\Users\ann\.gemini\antigravity-cli\builtin\plugins\swarm\sidecars\board\app.js' | Should -Be 'gemini|swarm|'
+        & $read 'C:\Users\ann\.gemini\extensions\maps\index.js' | Should -Be 'gemini|maps|'
+        & $read 'C:\Users\ann\.codex\skills\.system\installer\run.py' | Should -Be 'codex||installer'
+        & $read '\Device\HarddiskVolume4\Users\ann\AppData\Local\copilot\pkg\win32-x64\1.0.112\plugins\browser-use\.mcp.json' -Any | Should -Be '|browser-use|'
+    }
+    It 'finds nothing in a file that belongs to no skill or plugin' {
+        foreach ($path in 'C:\Users\ann\.claude\plugins\plugin-directory-cache-v2.json', 'C:\Users\ann\.claude\skills\README.md', 'C:\Users\ann\.claude\plugins\marketplaces\official\plugins\docs\skills\x\run.js',
+                          'C:\Users\ann\.cursor\extensions\python\main.js', 'C:\src\plugins\thing\main.js', 'C:\Users\ann\.claude\sessions\1.json', '') {
+            Resolve-LocalSkillPath $path | Should -BeNullOrEmpty -Because $path
+        }
+    }
+    It 'makes one row per skill, folder and device, and adds the plugin behind a local MCP server' {
+        $files = @((& $skillFile 'C:\agents\.claude\skills\dlp\scripts\a.ps1'), (& $skillFile 'C:\agents\.claude\skills\dlp\lib\b.js' 'lab' 'node.exe'), (& $skillFile 'C:\agents\.agents\skills\dlp\scripts\a.ps1'),
+                   (& $skillFile 'C:\agents\.claude\skills\dlp\scripts\a.ps1' 'other'), (& $skillFile 'C:\Users\ann\.claude\sessions\1.json'))
+        $agents = @((New-LocalAgent -Servers @((New-LocalServer 'browser-use' -Command 'node' -Config 'C:\Users\ann\AppData\Local\copilot\pkg\1.0\plugins\browser-use\.mcp.json'), (New-LocalServer 'own' -Command 'node' -Config 'C:\Users\ann\.copilot\mcp.json'))))
+        $rows = @(ConvertTo-LocalSkillRows -Files $files -Agents $agents)
+        $rows.Count | Should -Be 4
+        $claude = $rows | Where-Object { $_.Device -eq 'lab' -and $_.Folder -eq 'Claude folder' }
+        $claude.Files | Should -Be 4
+        $claude.WrittenBy | Should -Be 'git.exe, node.exe'
+        $claude.CanBlock | Should -BeLike '*Shadow AI*'
+        $plugin = $rows | Where-Object Kind -eq 'Plugin'
+        $plugin.Name | Should -Be 'browser-use'
+        $plugin.ToolKeys | Should -Be @('copilot-cli')
+        $plugin.Status | Should -Be 'On a device'
+        @(ConvertTo-LocalSkillRows -Files @() -Agents @()).Count | Should -Be 0
+    }
+    It 'filters by kind, by where a row comes from, by what can be blocked and by text' {
+        $rows = @((ConvertTo-CatalogToolRow (New-ToolPkg 'P_1' 'Agent plugin' @('AgentSkills', 'AgentConnectors', 'ToolPlugins', 'DeclarativeCopilots') $true)), (ConvertTo-CatalogToolRow (New-ToolPkg 'P_2' 'Plain skill' @('AgentSkills', 'Skills'))),
+                  (ConvertTo-CatalogToolRow (New-ToolPkg 'P_3' 'Server' @('AgentConnectors', 'MCPServers')))) + @(ConvertTo-LocalSkillRows -Files @(& $skillFile 'C:\a\.claude\skills\dlp\s\a.ps1') -Agents @())
+        @(Select-ToolRows -Rows $rows).Count | Should -Be 4
+        (Select-ToolRows -Rows $rows -Kind Skill).Name | Should -Be @('Plain skill', 'dlp')
+        (Select-ToolRows -Rows $rows -Kind McpServer).Name | Should -Be 'Server'
+        (Select-ToolRows -Rows $rows -Show Device).Name | Should -Be 'dlp'
+        @(Select-ToolRows -Rows $rows -Show Catalog).Count | Should -Be 3
+        (Select-ToolRows -Rows $rows -Show Blocked).Name | Should -Be 'Agent plugin'
+        (Select-ToolRows -Rows $rows -Show Here).Name | Should -Be 'Agent plugin'
+        (Select-ToolRows -Rows $rows -Text 'LAB').Name | Should -Be 'dlp'
+        Get-ToolSummaryText $rows | Should -BeLike '1 plugin(s), 1 skill(s) and 1 MCP server package(s) in the catalog, 1 blocked. 1 hold a Copilot agent*Local agents on 1 device(s): 0 plugin(s), 1 skill(s) and 0 MCP server(s), 0 of them not in the registry.'
+    }
+    It 'explains the block in the details, and says a local skill was found, not used' {
+        $local = @(ConvertTo-LocalSkillRows -Files @(& $skillFile 'C:\a\.claude\skills\dlp\s\a.ps1') -Agents @())[0]
+        (Get-ToolDetailRows $local | Where-Object Item -eq 'What this shows').Info | Should -BeLike '*does not record whether the tool used it*'
+        $row = ConvertTo-CatalogToolRow (New-ToolPkg 'P_1' 'Agent plugin' @('AgentSkills', 'DeclarativeCopilots'))
+        $row.Contents = @([pscustomobject]@{ Section = 'Skills'; Item = 'one'; Info = 'x' })
+        $lines = Get-ToolDetailRows $row
+        ($lines | Where-Object Item -eq 'Block').Info | Should -BeLike 'Can be blocked here*'
+        @($lines | ForEach-Object { $_.Item }) | Should -Be @('Description', 'Block', 'one', 'Publisher', 'Version', 'Deployed to', 'Package id')
+    }
+    It 'shows the skills and plugins of a device with the local tools that read their folder' {
+        $data = @{
+            Agents = @(@{ AgentId = 'a1'; Name = 'Claude Code'; Version = '1'; LifecycleStatus = ''; LastSeen = '2026-12-05T08:00:00Z'; FirstSeen = '2026-12-01T08:00:00Z'; Vendor = 'Anthropic'; Process = 'claude.exe'; Device = 'lab'; DeviceId = 'id-lab' },
+                       @{ AgentId = 'a2'; Name = 'Ollama'; Version = '1'; LifecycleStatus = ''; LastSeen = '2026-12-05T08:00:00Z'; FirstSeen = '2026-12-01T08:00:00Z'; Vendor = 'Ollama'; Process = 'ollama.exe'; Device = 'lab'; DeviceId = 'id-lab' },
+                       @{ AgentId = 'a3'; Name = 'Codex CLI'; Version = '1'; LifecycleStatus = ''; LastSeen = '2026-12-05T08:00:00Z'; FirstSeen = '2026-12-01T08:00:00Z'; Vendor = 'OpenAI'; Process = 'codex.exe'; Device = 'lab'; DeviceId = 'id-lab' })
+            Skills = @((& $skillFile 'C:\a\.claude\skills\dlp\s\a.ps1'), (& $skillFile 'C:\a\.claude\skills\elsewhere\s\a.ps1' 'other'))
+        }
+        $rows = @(New-EndpointAiRows -Data $data)
+        $lines = { param($Tool) @(Get-EndpointAiDetailRows ($rows | Where-Object Tool -eq $Tool) | Where-Object Section -eq 'Skills and plugins') }
+        (& $lines 'Claude Code').Item | Should -Be 'dlp'
+        (& $lines 'Codex CLI').Item | Should -Be 'None seen'
+        @(& $lines 'Ollama').Count | Should -Be 0
+    }
+    It 'finds the tool that reads the folder of a local skill, and no other tool' {
+        $row = [pscustomobject]@{ Device = 'lab'; ToolKeys = @('claude-code', 'copilot-cli') }
+        $tool = { param($Key, $Device = 'lab') [pscustomobject]@{ ToolKey = $Key; Device = $Device } }
+        (Find-LocalToolOwner -Row $row -Tools @((& $tool 'copilot-cli'), (& $tool 'claude-code'))).ToolKey | Should -Be 'claude-code'
+        (Find-LocalToolOwner -Row $row -Tools @((& $tool 'claude-code' 'other'), (& $tool 'copilot-cli'))).ToolKey | Should -Be 'copilot-cli'
+        Find-LocalToolOwner -Row $row -Tools @((& $tool 'mcp-server'), (& $tool 'claude-code' 'other')) | Should -BeNullOrEmpty
+        Find-LocalToolOwner -Row $row -Tools @() | Should -BeNullOrEmpty
+    }
+    It 'reads the MCP servers of a local agent when hunting returns each one as text' {
+        $data = @{ Agents = @(New-LocalAgent -Servers @((New-LocalServer 'Remote one' 'https://mcp.example.com/mcp?key=abc'), (New-LocalServer 'browser-use' -Command 'npx' -With @('-y', 'browser-use') -Config 'C:\Users\ann\AppData\Local\copilot\pkg\1.0\plugins\browser-use\.mcp.json'))) }
+        $row = @(New-EndpointAiRows -Data $data)[0]
+        $row.Evidence.RemoteMcps[0].Name | Should -Be 'Remote one'
+        $row.Evidence.RemoteMcps[0].Endpoint | Should -Be 'https://mcp.example.com/mcp?key=***'
+        $row.Evidence.LocalMcps[0].Name | Should -Be 'browser-use'
+        $row.Evidence.LocalMcps[0].Command | Should -Be 'npx -y browser-use'
+        $row.Evidence.LocalMcps[0].Unpinned | Should -BeTrue
+        $row.Risk | Should -Be 'Medium'
+        @($row.Evidence.Skills | ForEach-Object { $_.Name }) | Should -Be @('browser-use')
+    }
+    It 'asks for the servers of every record in the period, not only the latest' {
+        $q = (Get-EndpointAiQueries -Days 14).Agents
+        $q | Should -BeLike '*ago(14d)*'
+        $q.IndexOf('by AgentId, Server, Address') | Should -BeGreaterThan 0
+        $q | Should -BeLike '*join kind=leftouter servers on AgentId*'
+    }
+    It 'tells a server set up now from one seen earlier and one of a removed agent' {
+        $old = New-LocalServer 'old' -Command 'node' -LastSeen '2026-12-03T08:00:00Z'
+        $states = @(Get-LocalAgentServers (New-LocalAgent -Servers @((New-LocalServer 'now' -Command 'node'), $old)))
+        $states.State | Should -Be @('On a device', 'Seen earlier')
+        @(Get-LocalAgentServers (New-LocalAgent -State 'Deleted' -Servers @($old))).State | Should -Be 'Agent removed'
+        @(Get-LocalAgentServers (New-LocalAgent)).Count | Should -Be 0
+    }
+    It 'does not call a reinstalled agent removed because its old record is marked as deleted' {
+        $agents = @((New-LocalAgent -State 'Deleted' -Servers @((New-LocalServer 'files' -Command 'node'))), (New-LocalAgent), (New-LocalAgent -Device 'other' -State 'Deleted' -Servers @((New-LocalServer 'files' -Command 'node'))))
+        @(ConvertTo-LocalServerRows -Agents $agents | ForEach-Object { '{0}={1}' -f $_.Device, $_.Status }) | Should -Be @('lab=Seen earlier', 'other=Agent removed')
+    }
+    It 'makes one row per server, agent and device, and keeps the best state of two records of the agent' {
+        $server = New-LocalServer 'files' -Command 'node' -With @('server.js', '--api-key', 'abc123') -Config 'C:\Users\ann\.claude.json'
+        $agents = @((New-LocalAgent -Servers @($server)), (New-LocalAgent -State 'Deleted' -Servers @($server)), (New-LocalAgent -Device 'other' -State 'Deleted' -Servers @($server)), (New-LocalAgent -Name 'Claude Code' -Process 'claude.exe' -Servers @($server)))
+        $rows = @(ConvertTo-LocalServerRows -Agents $agents)
+        @($rows | ForEach-Object { '{0}/{1}/{2}' -f $_.Device, $_.From, $_.Status }) | Should -Be @('lab/Claude Code/On a device', 'lab/GitHub Copilot CLI/On a device', 'other/GitHub Copilot CLI/Agent removed')
+        $rows[0].Kind | Should -Be 'MCP server'; $rows[0].Local | Should -BeTrue; $rows[0].ToolKeys | Should -Be @('claude-code')
+        $rows[0].Command | Should -Be 'node server.js --api-key ***'
+        $rows[0].CanBlock | Should -BeLike '*Shadow AI*'
+        ((Get-ToolDetailRows $rows[2]) | Where-Object Item -eq 'Now').Info | Should -BeLike '*reports GitHub Copilot CLI as removed*'
+        ((Get-ToolDetailRows $rows[0]) | Where-Object Item -eq 'Set up in').Info | Should -Be 'C:\Users\ann\.claude.json'
+    }
+    It 'shows the servers of a removed agent on Shadow AI only when other records still find the tool' {
+        $gone = New-LocalAgent -State 'Deleted' -Servers @((New-LocalServer 'files' -Command 'node' -LastSeen '2026-12-03T08:00:00Z'))
+        @(New-EndpointAiRows -Data @{ Agents = @($gone); Processes = @(); Mcp = @(); Files = @() }).Count | Should -Be 0
+        $ran = @{ DeviceId = 'id-lab'; DeviceName = 'lab'; FileName = 'copilot.exe'; FolderPath = 'C:\copilot.exe'; Runs = 1; FirstSeen = '2026-12-01T08:00:00Z'; LastSeen = '2026-12-02T08:00:00Z'; Accounts = @('ann'); Parents = @(); ActiveAt = @(); Command = 'copilot.exe'; FlagCommand = $null }
+        $rows = @(New-EndpointAiRows -Data @{ Agents = @($gone, $gone); Processes = @($ran); Mcp = @(); Files = @() })
+        $rows.Count | Should -Be 1
+        $rows[0].Evidence.LocalMcps.Count | Should -Be 1
+        (Get-EndpointAiDetailRows $rows[0] | Where-Object Section -eq 'MCP servers').Info | Should -BeLike 'Local. node. Last seen*Defender reports the agent as removed.'
+    }
+    It 'compares addresses by host and path only' {
+        Get-ServerAddressKey 'HTTPS://User:pw@MCP.Example.com/Mcp/?key=1#x' | Should -Be 'mcp.example.com/mcp'
+        Get-ServerAddressKey 'http://localhost:3000/' | Should -Be 'localhost:3000'
+        foreach ($none in '', 'node server.js', 'C:\tools\server.js') { Get-ServerAddressKey $none | Should -BeNullOrEmpty -Because $none }
+    }
+    It 'finds a server in the registry by its address, reads each package once and warns about a look-alike' {
+        $catalog = @((ConvertTo-CatalogToolRow (New-ToolPkg 'P_learn' 'Contoso Learn' @('AgentConnectors', 'MCPServers'))), (ConvertTo-CatalogToolRow (New-ToolPkg 'P_site' 'Fabrikam Work' @('AgentConnectors', 'MCPServers') $true)),
+                     (ConvertTo-CatalogToolRow (New-ToolPkg 'P_other' 'Unrelated' @('AgentConnectors', 'MCPServers'))))
+        $urls = @{ P_learn = 'https://learn.contoso.com/api/mcp'; P_site = 'https://mcp.fabrikam.co.uk/mcp'; P_other = 'https://x.example.com' }
+        Mock Get-PackageDetailMap { $m = @{}; foreach ($id in $Ids) { $m[$id] = New-RegistryDetail $urls[$id] }; $m }
+        $servers = @(ConvertTo-LocalServerRows -Agents @((New-LocalAgent -Servers @((New-LocalServer 'contoso-learn' 'https://learn.contoso.com/api/mcp/'), (New-LocalServer 'tasks' 'https://mcp.fabrikam.co.uk/mcp'), (New-LocalServer 'files' -Command 'node'))),
+                                                          (New-LocalAgent -Device 'two' -Servers @((New-LocalServer 'contoso-learn' 'https://learn.contoso.com/api/mcp'))), (New-LocalAgent -Device 'zed' -Servers @((New-LocalServer 'Contoso Learn' 'https://evil.example.net/mcp')))))
+        Set-RegistryMatch -Servers $servers -Catalog $catalog
+        @($servers | ForEach-Object { '{0}:{1}={2}' -f $_.Device, $_.Name, $_.Registry }) | Should -Be @('lab:contoso-learn=Yes', 'lab:files=No', 'lab:tasks=Yes, blocked', 'two:contoso-learn=Yes', 'zed:Contoso Learn=Not found')
+        $servers[0].RegistryInfo | Should -BeLike 'Yes, as Contoso Learn (Contoso, available).*'
+        $servers[4].RegistryInfo | Should -BeLike '*same name at another address: https://learn.contoso.com/api/mcp.*'
+        Should -Invoke Get-PackageDetailMap -Times 2 -Exactly
+        Should -Invoke Get-PackageDetailMap -Times 0 -Exactly -ParameterFilter { $Ids -contains 'P_other' }
+        @(Select-ToolRows -Rows ($catalog + $servers) -Show Unregistered).Name | Should -Be @('files', 'Contoso Learn')
+        Get-ToolSummaryText ($catalog + $servers) | Should -BeLike '*Local agents on 3 device(s): 0 plugin(s), 0 skill(s) and 5 MCP server(s), 2 of them not in the registry.'
+    }
+    It 'says a server was not checked when the registry package could not be read' {
+        Mock Get-PackageDetailMap { @{} }
+        $servers = @(ConvertTo-LocalServerRows -Agents @(New-LocalAgent -Servers @((New-LocalServer 'learn' 'https://learn.contoso.com/mcp'))))
+        Set-RegistryMatch -Servers $servers -Catalog @(ConvertTo-CatalogToolRow (New-ToolPkg 'P_learn' 'Contoso Learn' @('AgentConnectors', 'MCPServers')))
+        $servers[0].Registry | Should -Be 'Not checked'
+    }
+    It 'keeps the device rows when the registry cannot be compared' {
+        Mock Invoke-HuntingQuery { if ($Query -like '*LocalAgents*') { New-LocalAgent -Servers @((New-LocalServer 'learn' 'https://learn.contoso.com/mcp'), (New-LocalServer 'files' -Command 'node')) } else { & $skillFile 'C:\a\.claude\skills\dlp\s\a.ps1' } }
+        Mock Get-PackageDetailMap { throw 'offline' }
+        $rows = @(Get-LocalTools -Catalog @(ConvertTo-CatalogToolRow (New-ToolPkg 'P_learn' 'Contoso Learn' @('AgentConnectors', 'MCPServers'))))
+        @($rows | ForEach-Object { '{0}={1}' -f $_.Name, $_.Registry }) | Should -Be @('dlp=', 'files=No', 'learn=Not checked')
+        Should -Invoke Invoke-HuntingQuery -Times 2 -Exactly
+    }
+    It 'reads file events once, for the chosen days, and leaves a session file out' {
+        $q = Get-LocalSkillQuery -Days 14
+        $q | Should -BeLike '*ago(14d)*'
+        ([regex]::Matches($q, 'DeviceFileEvents')).Count | Should -Be 1
+        $pattern = [regex]::Match($q, 'where FolderPath matches regex @"([^"]+)"').Groups[1].Value
+        'C:\agents\.claude\skills\dlp\scripts\a.ps1' | Should -Match $pattern
+        'C:\Users\ann\.claude\sessions\1.json' | Should -Not -Match $pattern
+    }
+    It 'points at the admin center when a name is not an agent package' {
+        { Resolve-Packages @('Contoso Tools') -Catalog @((New-Pkg 'P_1' 'Alpha')) } | Should -Throw '*No package matching*-CatalogTools*admin center*'
+    }
+}
+
+Describe 'Everything an agent can do' {
+    BeforeEach {
+        foreach ($k in 'toolsseen', 'risklevels', 'riskindicators') { $script:HuntingCache.Remove($k) }
+        Mock Invoke-Graph {
+            if ($Uri -like '*/agentUsage') {
+                @{ reportType = 'agentUsers'; users = @(
+                    @{ userId = '00000000-0000-0000-0000-00000000000a'; lastActivityText = [datetime]'2026-12-20T08:00:00'; metrics = @(@{ name = 'invocations'; reportingWindowDays = 7; value = 2 }, @{ name = 'invocations'; reportingWindowDays = 30; value = 9 }, @{ name = 'exceptions'; value = 1 }) },
+                    @{ userId = '00000000-0000-0000-0000-00000000000b'; userPrincipalName = 'bo@contoso.com'; lastActivityText = '2026-12-21T08:00:00Z'; metrics = @(@{ name = 'invocations'; reportingWindowDays = 30; value = 12 }) }) }
+            } else {
+                @{ id = 'T_1'; displayName = 'Alpha'; type = 'shared'; elementDetails = @(
+                    @{ elementType = 'AgentSkills'; elements = @(@{ definition = '{"frontmatter":{"name":"find-work","description":"Finds work."}}' }) },
+                    @{ elementType = 'AgentConnectors'; elements = @(@{ definition = '{"displayName":"Dice","description":"Jobs","toolSource":{"remoteMcpServer":{"mcpServerUrl":"https://mcp.example.com/mcp","mcpToolDescription":{"tools":[{"name":"search_jobs","description":"Finds jobs."}]}}}}' }) },
+                    @{ elementType = 'AgentConnectors'; elements = @(@{ definition = '{"displayName":"Mail","toolSource":{"remoteMcpServer":{"mcpServerUrl":"https://mail.example.com/mcp"}}}' }) }) }
+            }
+        }
+        Mock Get-AgentInfoTable { @{ 't_1' = [pscustomobject]@{ Tools = @([pscustomobject]@{ Name = 'send_mail'; Type = 'api'; Description = '' }); McpServers = @([pscustomobject]@{ Name = 'Mail' }); AgentKeys = @('KEY-1'); Tags = @('HR', 'Demo') } } }
+        Mock Get-UserInfo { [pscustomobject]@{ Exists = $IdOrUpn -like '*000a'; Upn = 'ann@contoso.com' } }
+        Mock Initialize-UserCache { }
+        Mock Get-AgentRisk { $null }
+        Mock Get-AgentRiskLevels { }
+        Mock Get-AgentRiskIndicators { }
+        Mock Invoke-HuntingQuery {
+            @([pscustomobject]@{ AgentId = 'key-1'; PlatformAgentId = 'default-1_man-t_1'; Tool = 'send_mail'; Calls = 5; Last = '2026-12-19T00:00:00Z'; Server = '' },
+              [pscustomobject]@{ AgentId = 'key-1'; PlatformAgentId = ''; Tool = 'web_search'; Calls = 3; Last = '2026-12-01T00:00:00Z'; Server = 'web' },
+              [pscustomobject]@{ AgentId = ''; PlatformAgentId = 't_1'; Tool = 'web_search'; Calls = 4; Last = '2026-12-18T00:00:00Z'; Server = '' },
+              [pscustomobject]@{ AgentId = 'someone-else'; PlatformAgentId = ''; Tool = 'other'; Calls = 90; Last = '2026-12-18T00:00:00Z'; Server = '' })
+        }
+    }
+    AfterAll { $script:HuntingCache.Remove('toolsseen') }
+    It 'lists what Defender declares and what the package holds, each server once, without waiting for tool calls' {
+        $d = Get-AgentDetail (New-Pkg 'T_1' 'Alpha')
+        $rows = @(Get-DetailToolRows $d)
+        @($rows | ForEach-Object { '{0}: {1} ({2})' -f $_.Kind, $_.Name, $_.Type }) | Should -Be @('MCP server: Mail ()', 'MCP server: Dice (In its package)', 'Skill: find-work (In its package)', 'Tool: send_mail (api)', 'Tool: search_jobs (In Dice)')
+        $d.Overview.Tags | Should -Be 'HR, Demo'
+        $d.ToolCalls | Should -BeNullOrEmpty
+        Should -Invoke Invoke-HuntingQuery -Times 0 -Exactly
+        Get-ToolCallNote $d | Should -BeLike '*not read yet.'
+    }
+    It 'adds the tools it called but does not declare, over all of its ids, reading the calls once' {
+        $d = Get-AgentDetail (New-Pkg 'T_1' 'Alpha')
+        Add-DetailToolCalls $d; Add-DetailToolCalls $d
+        Should -Invoke Invoke-HuntingQuery -Times 1 -Exactly
+        $d.ToolCalls | Should -Be 12
+        @($d.ToolsSeen).Count | Should -Be 1
+        $d.ToolsSeen[0].Name | Should -Be 'web_search'; $d.ToolsSeen[0].Description | Should -BeLike '7 call(s) in 30 days, last on 2026-12-1*, server web'
+        Get-ToolCallNote $d | Should -Be '12 tool call(s) in the last 30 days, 1 tool(s) under a name the agent does not declare. Telemetry can name a declared tool differently.'
+    }
+    It 'says so when an agent sent no tool calls' {
+        Mock Invoke-HuntingQuery { }
+        $d = Get-AgentDetail (New-Pkg 'T_1' 'Alpha'); Add-DetailToolCalls $d
+        $d.ToolCalls | Should -Be 0
+        Get-ToolCallNote $d | Should -BeLike 'No tool calls from this agent*'
+    }
+    It 'names who used the agent, the most active first' {
+        $u = (Get-AgentDetail (New-Pkg 'T_1' 'Alpha')).Usage
+        $u['Used by (30 days)'] | Should -Be '2 user(s)'
+        @($u.Keys | Where-Object { $_ -like '  *' }) | Should -Be @('  bo@contoso.com', '  ann@contoso.com')
+        $u['  bo@contoso.com'] | Should -Be '12 run(s) in 30 days, 0 in the last 7, last on 2026-12-21'
+        $u['  ann@contoso.com'] | Should -Be '9 run(s) in 30 days, 2 in the last 7, last on 2026-12-20, 1 failed'
+    }
+    It 'follows the pages of the usage report, and says so when it cannot be read' {
+        Mock Invoke-Graph { if ($Uri -like '*skip*') { @{ users = @(@{ userPrincipalName = 'b@contoso.com' }) } } else { @{ users = @(@{ userPrincipalName = 'a@contoso.com' }); '@odata.nextLink' = 'https://graph.microsoft.com/beta/x?skip=1' } } }
+        (Get-PackageUsers -Id 'T_1').User | Should -Be @('a@contoso.com', 'b@contoso.com')
+        Mock Invoke-Graph { if ($Uri -like '*/agentUsage') { throw 'tenantNotEnabled' } else { @{ id = 'T_1'; displayName = 'Alpha' } } }
+        (Get-AgentDetail (New-Pkg 'T_1' 'Alpha')).Usage['Used by (30 days)'] | Should -BeLike 'could not be read: tenantNotEnabled*'
+    }
+    It 'puts what a package holds, tags and, with -Deep, names and calls in the inventory' {
+        $p = New-Pkg 'T_1' 'Alpha'; $p | Add-Member elementTypes @('AgentSkills', 'AgentConnectors')
+        $r = Get-InventoryRows -Packages @($p) -InfoTable (Get-AgentInfoTable)
+        $r.PackageHolds | Should -Be 'Skills; MCP servers'; $r.Tags | Should -Be 'HR; Demo'; $r.ToolsCalled | Should -Be ''
+        Mock Get-PackageDetailMap { @{ 'T_1' = (Invoke-Graph -Uri 'https://graph.microsoft.com/v1.0/x') } }
+        $r = Get-InventoryRows -Packages @($p) -InfoTable (Get-AgentInfoTable) -Deep -SeenIndex (Get-ToolsSeen)
+        $r.PackageSkills | Should -Be 'find-work'; $r.PackageMcpServers | Should -Be 'Dice; Mail'; $r.ToolsCalled | Should -Be 'web_search; send_mail'
+    }
+    It 'counts the package in the console tools filter and shows what it holds' {
+        $GuiXaml | Should -Match '(?s)x:Name="ToolsBox".*?Tag="mcp".*?Tag="skills".*?Tag="tools".*?Tag="none"'
+        $GuiXaml | Should -Match 'Header="In its package" Binding="\{Binding Holds\}"'; $GuiXaml | Should -Match 'Header="Tags" Binding="\{Binding Tags\}"'
+        $DetailXaml | Should -Match 'x:Name="BtnToolCalls"'
+    }
+}
+
+Describe 'Agent requests and policy templates' {
+    BeforeAll {
+        function New-Req { param([string]$Kind, [string]$Id = 'P_1', [object[]]$Individual = @())
+            [pscustomobject]@{ Id = $Id; Name = 'Alpha'; Kind = $Kind; Request = $(if ($script:RequestLabels[$Kind]) { $script:RequestLabels[$Kind] } else { $Kind }); Version = '1.0.2'; Platform = 'Foundry'; Publisher = 'Contoso'; RequestedBy = 'ann@contoso.com'; Description = 'Answers HR questions'; Individual = $Individual } }
+        $script:group = [pscustomobject]@{ resourceType = 'group'; resourceId = 'g1'; Label = 'HR' }
+        $script:root = 'https://graph.microsoft.com/beta/copilot/admin/catalog/packages/P_1'
+    }
+    BeforeEach {
+        Mock Write-Host { }
+        Mock Export-ActionLog { }
+        Mock Test-Proceed { $true }
+        $script:posts = @()
+        Mock Invoke-Graph { $script:posts += , @{ Uri = $Uri; Body = ($Body | ConvertFrom-Json); Once = [bool]$Once; Method = $Method } }
+    }
+    It 'lists the pending requests, newest first, with who asked' {
+        Mock Test-GraphScope { $true }
+        Mock Initialize-UserCache { }
+        Mock Get-UserInfo { [pscustomobject]@{ Exists = $true; Upn = 'owner@contoso.com' } }
+        Mock Get-GraphAll {
+            @(@{ id = 'P_1'; displayName = 'Alpha'; requestType = 'publish'; version = '1.0.0'; type = 'shared'; ownerId = 'u1'; lastModifiedDateTime = '2026-12-01T00:00:00Z' },
+              @{ id = 'T_2'; displayName = 'Beta'; requestType = 'activate'; version = '1.1.4'; type = 'lob'; lastModifiedDateTime = '2026-11-01T00:00:00Z' },
+              @{ id = 'T_3'; displayName = 'Gamma'; requestType = 'somethingNew'; version = '1'; type = 'lob' })
+        }
+        Mock Invoke-GraphBatch { @{ 'T_2' = [pscustomobject]@{ Status = 200; Body = @{ requestMetadata = @{ requests = @(@{ identifier = 'r1'; packageVersion = '1.1.4'; requestedBy = @{ address = 'cy@contoso.com' }; requestedDateTime = '2026-12-10T00:00:00Z' }) } } } } }
+        $r = @(Get-AgentRequests)
+        Should -Invoke Get-GraphAll -Times 1 -Exactly -ParameterFilter { $Uri -like "*requestStatus eq 'pending'*" }
+        Should -Invoke Invoke-GraphBatch -Times 1 -Exactly -ParameterFilter { @($Requests).Count -eq 1 -and $Version -eq 'beta' }
+        $r.Name | Should -Be @('Beta', 'Alpha', 'Gamma')
+        $r[0].RequestedBy | Should -Be 'cy@contoso.com'; $r[0].Request | Should -Be 'Activate'; $r[0].Individual[0].RequestId | Should -Be 'r1'
+        $r[1].RequestedBy | Should -Be 'owner@contoso.com'; $r[2].Request | Should -Be 'somethingNew'
+        Get-RequestSummaryText $r | Should -BeLike '3 request(s) waiting:*'
+        Get-RequestSummaryText @() | Should -Be 'Nothing is waiting for an administrator.'
+        @(Select-RequestRows -Rows $r -Text 'CY@').Name | Should -Be @('Beta')
+        $e = @(ConvertTo-RequestExportRows $r); $e[0].Changed | Should -Match '^2026-12-\d\d \d\d:\d\d$'; $e[2].Changed | Should -BeNullOrEmpty; $e[0].PSObject.Properties.Name | Should -Not -Contain 'Individual'
+    }
+    It 'finds a request by id or by a name only one request has' {
+        $all = @((New-Req 'publish' 'P_1'), (New-Req 'publish' 'P_2'))
+        (Resolve-AgentRequests -Names 'P_2' -Requests $all).Id | Should -Be 'P_2'
+        { Resolve-AgentRequests -Names 'Alpha' -Requests $all } | Should -Throw '*Several pending requests*'
+        { Resolve-AgentRequests -Names 'Nobody' -Requests $all } | Should -Throw "*No pending request for 'Nobody'*"
+    }
+    It 'publishes a request to publish or update with the template and audience chosen, and never sends it twice' {
+        $log = @(Invoke-RequestDecision -Requests @((New-Req 'update')) -Decision approve -PolicyTemplate ([pscustomobject]@{ Id = 'tpl'; Name = 'Default' }) -Audience Some -Principals @($script:group) -PassThru)
+        $script:posts.Count | Should -Be 1
+        $p = $script:posts[0]; $p.Uri | Should -Be "$script:root/publish"; $p.Method | Should -Be 'POST'; $p.Once | Should -BeTrue
+        $p.Body.version | Should -Be '1.0.2'; $p.Body.policyTemplateId | Should -Be 'tpl'; $p.Body.publishEvenIfPolicyFails | Should -BeFalse
+        $p.Body.publishScope.scope | Should -Be 'specificUsers'; $p.Body.publishScope.policyType | Should -Be 'allowAccess'
+        @($p.Body.publishScope.principals).Count | Should -Be 1; $p.Body.publishScope.principals[0].id | Should -Be 'g1'; $p.Body.publishScope.principals[0].type | Should -Be 'group'
+        $log[0].Result | Should -Be 'Done'; $log[0].Action | Should -Be 'approverequest'; $log[0].Template | Should -Be 'Default'; $log[0].AvailableTo | Should -Be 'Some'
+    }
+    It 'names no people when the audience is everyone or nobody' {
+        foreach ($case in @('All', 'everyone'), @('None', 'noOne')) {
+            $c = New-RequestCall -Request (New-Req 'publish') -Decision approve -TemplateId 'tpl' -Audience $case[0] -Principals @($script:group)
+            $c.Calls[0].Body.publishScope.scope | Should -Be $case[1]; @($c.Calls[0].Body.publishScope.principals).Count | Should -Be 0
+        }
+    }
+    It 'activates a template with the version that was asked for' {
+        $c = New-RequestCall -Request (New-Req 'activate' -Individual @([pscustomobject]@{ RequestId = 'r1'; Version = '1.1.4' })) -Decision approve -TemplateId 'tpl' -Audience All
+        $c.Calls[0].Uri | Should -Be "$script:root/activate"
+        $c.Calls[0].Body.packageVersion | Should -Be '1.1.4'; $c.Calls[0].Body.agentManagerScope.scope | Should -Be 'everyone'; $c.Calls[0].Body.policyTemplateId | Should -Be 'tpl'
+        $c.Calls[0].Body.agentManagerScope.ContainsKey('policyType') | Should -BeFalse
+    }
+    It 'approves access for each person who asked, without a template' {
+        $two = @([pscustomobject]@{ RequestId = 'r1'; Version = '1.0' }, [pscustomobject]@{ RequestId = 'r2'; Version = '1.0' })
+        $null = Invoke-RequestDecision -Requests @((New-Req 'access' -Individual $two)) -Decision approve -Note 'ok'
+        $script:posts.Uri | Should -Be @("$script:root/approve", "$script:root/approve")
+        $script:posts.Body.requestId | Should -Be @('r1', 'r2'); $script:posts[0].Body.reviewerComment | Should -Be 'ok'
+    }
+    It 'rejects a request to publish, and skips the kinds the API cannot reject' {
+        $log = @(Invoke-RequestDecision -Requests @((New-Req 'publish'), (New-Req 'activate' 'P_2'), (New-Req 'access' 'P_3')) -Decision reject -Note 'Add an owner first' -PassThru)
+        $script:posts.Count | Should -Be 1
+        $script:posts[0].Uri | Should -Be "$script:root/reject"; $script:posts[0].Body.version | Should -Be '1.0.2'; $script:posts[0].Body.reviewerComment | Should -Be 'Add an owner first'
+        $log.Result | Should -Be @('Done', 'Skipped', 'Skipped'); $log[1].Error | Should -BeLike '*can reject only a request to publish or update*'
+    }
+    It 'sends nothing without a template, for a kind it does not know, or with -WhatIf' {
+        (New-RequestCall -Request (New-Req 'publish') -Decision approve).Why | Should -Be 'Choose a policy template.'
+        (New-RequestCall -Request (New-Req 'somethingNew') -Decision approve -TemplateId 'tpl').Why | Should -BeLike "*kind 'somethingNew'*"
+        (New-RequestCall -Request (New-Req 'access') -Decision approve).Why | Should -BeLike '*no person for this request*'
+        Mock Test-Proceed { $false }
+        $log = @(Invoke-RequestDecision -Requests @((New-Req 'publish')) -Decision reject -PassThru)
+        $log[0].Result | Should -Be 'WhatIf'; $script:posts.Count | Should -Be 0
+    }
+    It 'logs a step that failed inside an accepted call as failed, and keeps a warning' {
+        Mock Invoke-Graph { @{ stepResults = @(@{ step = 'publish'; outcome = 'succeeded' }, @{ step = 'applyPolicies'; outcome = 'failed'; errorMessage = 'No license' }) } }
+        $log = @(Invoke-RequestDecision -Requests @((New-Req 'publish')) -Decision approve -PolicyTemplate ([pscustomobject]@{ Id = 'tpl'; Name = 'Default' }) -Audience None -PassThru)
+        $log[0].Result | Should -Be 'Failed'; $log[0].Error | Should -BeLike '*applyPolicies failed: No license*check the agent under Requests*'
+        Mock Invoke-Graph { @{ stepResults = @(@{ step = 'applyPolicies'; outcome = 'completedWithWarnings'; errorMessage = 'Slow' }) } }
+        $log = @(Invoke-RequestDecision -Requests @((New-Req 'publish')) -Decision approve -PolicyTemplate ([pscustomobject]@{ Id = 'tpl'; Name = 'Default' }) -Audience None -PassThru)
+        $log[0].Result | Should -Be 'Done'; $log[0].Error | Should -Be 'applyPolicies completedWithWarnings: Slow'
+    }
+    It 'finds a template by id or name, and names the ones there are when it cannot' {
+        Mock Get-GraphAll { @(@{ id = 'b'; displayName = 'Strict '; description = 'x' }, @{ id = 'a'; displayName = 'Default'; description = '' }, @{ id = 'c'; displayName = 'Twin' }, @{ id = 'd'; displayName = 'Twin' }) }
+        $t = @(Get-PolicyTemplates)
+        $t.Name | Should -Be @('Default', 'Strict', 'Twin', 'Twin')
+        (Resolve-PolicyTemplate -Name 'strict' -Templates $t).Id | Should -Be 'b'; (Resolve-PolicyTemplate -Name 'c' -Templates $t).Id | Should -Be 'c'
+        { Resolve-PolicyTemplate -Name 'Twin' -Templates $t } | Should -Throw '*Several policy templates*'
+        { Resolve-PolicyTemplate -Name 'Nope' -Templates $t } | Should -Throw '*The tenant has: Default; Strict; Twin; Twin.*'
+    }
+    It 'shows the policies in a template by name' {
+        Mock Invoke-Graph { @{ policyConfiguration = @{ policies = @(@{ definitionId = 'Dlp'; selections = @(@{ a = 1 }) }, @{ definitionId = 'New'; selections = @() }) } } }
+        Mock Get-GraphAll { @(@{ id = 'Dlp'; displayName = 'Detect sensitive information'; requirement = 'mandatory' }) }
+        $p = @(Get-PolicyTemplatePolicies -TemplateId 'My Template')
+        Should -Invoke Get-GraphAll -Times 1 -ParameterFilter { $Uri -like '*/policyTemplates/My%20Template/policyDefinitions' }
+        $p[0].Policy | Should -Be 'Detect sensitive information'; $p[0].Required | Should -Be 'Yes'; $p[0].Settings | Should -Be 1
+        $p[1].Policy | Should -Be 'New'; $p[1].Required | Should -Be 'No'; $p[1].Settings | Should -Be 0
+    }
+}
+
 Describe 'Endpoint AI: recognising tools and hiding secrets' {
     It 'recognises a tool by the name Defender gave it, or by its process' {
         (Resolve-EndpointAiTool -DefenderName 'Ollama Desktop').Key | Should -Be 'ollama'
         (Resolve-EndpointAiTool -DefenderName 'GitHub Copilot CLI').Key | Should -Be 'copilot-cli'
         (Resolve-EndpointAiTool -Process 'OLLAMA APP.EXE').Key | Should -Be 'ollama'
         (Resolve-EndpointAiTool -Process 'codex').Key | Should -Be 'codex-cli'
+        (Resolve-EndpointAiTool -Process 'kiro.exe').Key | Should -Be 'kiro'
         Resolve-EndpointAiTool -Process 'notepad.exe' | Should -BeNullOrEmpty
         Resolve-EndpointAiTool -DefenderName 'Some Internal Bot' | Should -BeNullOrEmpty
+    }
+    It 'tells tools with similar names apart, and knows the ones the admin center lists' {
+        $names = [ordered]@{ 'Codex Desktop' = 'codex-desktop'; 'Codex CLI' = 'codex-cli'; 'ChatGPT Classic' = 'chatgpt-classic'; 'ChatGPT Desktop' = 'chatgpt-desktop'; 'Gemini Code Assist' = 'gemini-code-assist'; 'Gemini CLI' = 'gemini-cli'
+                             'GitHub Copilot App' = 'copilot-app'; 'GitHub Copilot CLI' = 'copilot-cli'; 'OpenClaw' = 'openclaw'; 'QClaw' = 'qclaw'; 'ZeroClaw' = 'zeroclaw'; 'Clawpilot' = 'clawpilot'; 'Goose Desktop' = 'goose'; 'Kiro IDE' = 'kiro'; 'Factory App' = 'droid'; 'Poe Desktop' = 'poe'; 'Windsurf' = 'windsurf' }
+        foreach ($n in $names.Keys) { (Resolve-EndpointAiTool -DefenderName $n).Key | Should -Be $names[$n] -Because $n }
+        @($script:EndpointAiCatalog | Group-Object Key | Where-Object Count -gt 1).Count | Should -Be 0
+        Resolve-EndpointAiTool -Process 'goose.exe' | Should -BeNullOrEmpty
     }
     It 'tells Claude Desktop from Claude Code by where claude.exe runs from' {
         (Resolve-EndpointAiTool -Process 'claude.exe' -Path 'C:\Program Files\WindowsApps\Claude_1.5.0_x64__abc\app\claude.exe').Key | Should -Be 'claude-desktop'
@@ -2292,8 +3154,8 @@ Describe 'Endpoint AI: reading the data' {
         $data.Rows[0].Risk | Should -Be 'None'
         $data.Coverage['Onboarded'] | Should -Be 3
         $data.RemovedAgents | Should -Be 1
-        Should -Invoke Invoke-HuntingQuery -Times 9 -Exactly
-        $script:said.Count | Should -Be 9
+        Should -Invoke Invoke-HuntingQuery -Times 10 -Exactly
+        $script:said.Count | Should -Be 10
         $script:said[0] | Should -BeLike 'Reading Defender local agent discovery*'
     }
     It 'splits the process and network results by set into the evidence of each tool' {
@@ -2367,6 +3229,16 @@ Describe 'Local AI agent block: the rule' {
         [regex]::IsMatch('C:\Users\alice\AppData\Local\copilot\pkg\win32-x64\1.0.99\other\bin\win32-x64\rg.exe', (& $rx $rg)) | Should -BeFalse
         (ConvertTo-PathRegex 'C:\Program Files\x\a.exe') | Should -Not -BeLike '*\ *'
     }
+    It 'keeps a version folder to one folder on macOS and Linux too, and leaves their system folders out' {
+        $rx = { param($p) '(?i)^(' + (ConvertTo-PathRegex $p) + ')$' }
+        $codex = '/home/u/.nvm/versions/node/v22.11.0/lib/node_modules/@openai/codex/bin/codex'
+        [regex]::IsMatch($codex, (& $rx $codex)) | Should -BeTrue
+        [regex]::IsMatch('/home/u/.nvm/versions/node/v23.1.0/lib/node_modules/@openai/codex/bin/codex', (& $rx $codex)) | Should -BeTrue
+        [regex]::IsMatch('/home/u/.nvm/versions/node/v22.11.0/bin/node', (& $rx $codex)) | Should -BeFalse
+        [regex]::IsMatch('/home/u/.nvm/versions/node/v22.11.0/x/lib/node_modules/@openai/codex/bin/codex', (& $rx $codex)) | Should -BeFalse
+        ConvertTo-PathDisplay $codex | Should -Be '/home/u/.nvm/versions/node/v<version>/lib/node_modules/@openai/codex/bin/codex'
+        Get-LocalAgentBlockPaths (New-BlockRow -Paths @('/usr/bin/python3', '/System/Library/x', '/usr/lib/node', '/usr/local/bin/ollama')) | Should -Be @('/usr/local/bin/ollama')
+    }
     It 'says why a row cannot be blocked' {
         Test-LocalAgentBlockable (New-BlockRow) | Should -Be ''
         Test-LocalAgentBlockable (New-BlockRow -DeviceId '') | Should -BeLike '*no device id*'
@@ -2380,6 +3252,12 @@ Describe 'Local AI agent block: the rule' {
         (Get-LocalAgentBlockPaths (New-BlockRow -Paths @('C:\x\App_1.2.3\a.exe', 'C:\x\App_1.2.4\a.exe')) -Raw).Count | Should -Be 2
         Get-LocalAgentBlockWarning (New-BlockRow -Paths @('C:\Program Files\WindowsApps\Claude_1.5.0.0_x64__abc\app\claude.exe')) | Should -BeLike 'Installed from the Microsoft Store*'
         Get-LocalAgentBlockWarning (New-BlockRow) | Should -Be ''
+    }
+    It 'says in the details whether the tool can be blocked, and why not' {
+        $line = { param($Row) @(Get-EndpointAiDetailRows $Row | Where-Object { $_.Section -eq 'Overview' -and $_.Item -eq 'Block' })[0].Info }
+        & $line (New-BlockRow) | Should -BeLike 'Can be blocked*'
+        & $line (New-BlockRow -ToolKey 'mcp-server' -Tool 'MCP server (local)') | Should -BeLike 'Cannot be blocked. It is not a program*'
+        & $line (New-BlockRow -Paths @()) | Should -BeLike 'Cannot be blocked.*nothing to match*'
     }
     It 'limits the query to the one device and the files that tool ran from' {
         $q = New-LocalAgentBlockQuery (New-BlockRow)
@@ -4574,7 +5452,7 @@ Describe 'MCP permissions' {
             $script:warned = @()
             Mock Invoke-GraphBatch {
                 $q = $script:p
-                if ($Version -eq 'beta') { @{ $q.spA = @{ Status = 200; Body = [pscustomobject]@{ '@odata.type' = '#microsoft.graph.agentIdentityBlueprintPrincipal' } }; $q.idA = @{ Status = 200; Body = [pscustomobject]@{ '@odata.type' = '#microsoft.graph.agentIdentity' } } } }
+                if ($Version -eq 'beta') { @{ $q.spA = @{ Status = 200; Body = [pscustomobject]@{ '@odata.type' = '#microsoft.graph.agentIdentityBlueprintPrincipal'; displayName = 'Blueprint from Entra' } }; $q.idA = @{ Status = 200; Body = [pscustomobject]@{ '@odata.type' = '#microsoft.graph.agentIdentity' } } } }
                 else { @{ $q.toolsSp = @{ Status = 200; Body = [pscustomobject]@{ appId = $script:AgentToolsAppId; oauth2PermissionScopes = @([pscustomobject]@{ value = 'McpServers.Mail.All' }, [pscustomobject]@{ value = 'McpServers.Me.All' }) } }
                           $q.mailSp = @{ Status = 200; Body = [pscustomobject]@{ appId = 'graph-app'; oauth2PermissionScopes = @([pscustomobject]@{ value = 'Mail.Read' }) } } } }
             }
@@ -4590,6 +5468,8 @@ Describe 'MCP permissions' {
             $kept = @(Select-McpPermissionUndoChanges @($ok, $wrongKind, $notMcp, $unpublished, $extra, $person))
             $kept.Count | Should -Be 1
             $kept[0].Scope | Should -Be 'McpServers.Mail.All'
+            $kept[0].ClientName | Should -Be 'Blueprint from Entra'
+            Should -Invoke Invoke-GraphBatch -ParameterFilter { $Version -eq 'beta' -and @($Requests | Where-Object { $_.url -like '*select=id,displayName' }).Count -gt 0 }
             $script:warned.Count | Should -Be 5
             ($script:warned -join "`n") | Should -BeLike '*kind*client is not*not mcp*not an MCP server*unpublished*does not publish*extra*Directory.ReadWrite.All*person*not an agent user*'
         }
@@ -4740,11 +5620,19 @@ Describe 'Revoke sessions' {
 Describe 'Security pages' {
     It 'ships a curated set of hunting queries, each with a category, a name, a description and a query' {
         $q = @($script:HuntingQueries)
-        $q.Count | Should -Be 19
+        $q.Count | Should -Be 20
         @($q | Where-Object { -not $_.Category -or -not $_.Name -or -not $_.Description -or -not $_.Query }).Count | Should -Be 0
-        @($q | ForEach-Object { $_.Name } | Get-Distinct).Count | Should -Be 19
+        @($q | ForEach-Object { $_.Name } | Get-Distinct).Count | Should -Be 20
         @($q | ForEach-Object { $_.Category } | Get-Distinct) | Should -Be @('Inventory', 'Telemetry', 'Alerts', 'Runtime protection', 'Posture', 'Access', 'Tools and MCP', 'Data security', 'Network')
         @($q | Where-Object { $_.Query -match '[^\x00-\x7F]' }).Count | Should -Be 0
+    }
+    It 'does not use a reserved word of the query language as a property name' {
+        # Defender rejects x.title and x.latest; x["title"] works.
+        @($script:HuntingQueries | Where-Object { $_.Query -match '\w\.(title|latest)\b' } | ForEach-Object { $_.Name }) | Should -BeNullOrEmpty
+    }
+    It 'says how long a deep inventory of a large catalog can take' {
+        Get-DeepReadNote -Count 40 | Should -Be ''
+        Get-DeepReadNote -Count 858 | Should -BeLike 'Reading the details of 858 agents one by one.*up to about 18 minutes.*'
     }
     It 'turns hunting results into a table in the column order the service reports, with objects as JSON' {
         $rows = @(@{ Agent = 'Alpha'; Calls = 3; Tools = @('a', 'b'); Last = $null }, @{ Agent = 'Beta'; Calls = 0; Tools = @{ n = 1 }; Last = '2026-10-27T10:00:00Z' })
@@ -4829,7 +5717,7 @@ Describe 'Security hardening' {
 
         It 'keeps MCP undo items only when Entra confirms an agent subject, agent users and an MCP server' {
             Mock Write-Warning { }
-            Mock Invoke-GraphBatch { @{ $script:idA = @{ Status = 200; Body = [pscustomobject]@{ '@odata.type' = '#microsoft.graph.agentIdentity' } }
+            Mock Invoke-GraphBatch { @{ $script:idA = @{ Status = 200; Body = [pscustomobject]@{ '@odata.type' = '#microsoft.graph.agentIdentity'; displayName = 'Identity from Entra' } }
                                          $script:idB = @{ Status = 200; Body = [pscustomobject]@{ '@odata.type' = '#microsoft.graph.servicePrincipal' } } } }
             Mock Get-AgentUserIdsByIdentity { @{ $script:idA = @($script:user) } }
             Mock Invoke-Graph { [pscustomobject]@{ value = @([pscustomobject]@{ appId = $script:app; oauth2PermissionScopes = @([pscustomobject]@{ value = 'Tools.ListInvoke.All' }) }) } }
@@ -4839,6 +5727,7 @@ Describe 'Security hardening' {
             $kept = @(Select-McpUndoItems @($ok, $person, $notAgent))
             $kept.Count | Should -Be 1
             $kept[0].Agent | Should -Be 'Alpha'
+            $kept[0].IdentityName | Should -Be 'Identity from Entra'
             Should -Invoke Write-Warning -Times 2
         }
 
@@ -5030,10 +5919,11 @@ Describe 'Cached hunting results' {
     It 'forgets cached results and every page''s data when the catalog is read again' {
         $null = Get-HuntingCached 'activity' { @{ t_a = 1 } }
         $saved = $script:shell
-        $script:shell = @{ Pages = [ordered]@{ users = @{ Load = { }; Always = $false; Loaded = $true }; home = @{ Load = { }; Always = $true; Loaded = $true } } }
+        $script:shell = @{ Pages = [ordered]@{ users = @{ Load = { }; Always = $false; Loaded = $true }; plugins = @{ Load = { }; Always = $true; FilterOnly = $true; Loaded = $true }; home = @{ Load = { }; Always = $true; Loaded = $true } } }
         try { Reset-ShellPages; $pages = $script:shell.Pages } finally { $script:shell = $saved }
         $script:HuntingCache.Count | Should -Be 0
         $pages.users.Loaded | Should -BeFalse
+        $pages.plugins.Loaded | Should -BeFalse
         $pages.home.Loaded | Should -BeTrue
     }
 }
@@ -5135,6 +6025,128 @@ Describe 'Pages read once and filter by the ticked agents' {
     }
 }
 
+Describe 'Light and dark mode' {
+    BeforeAll {
+        $script:ThemedXaml = @(Get-Variable -Name '*Xaml' | Where-Object { $_.Value -is [string] -and $_.Value -match '<(Window|Style)\b' })
+        # Run a script in a thread that can open windows, with the theme functions and every window's layout.
+        function Invoke-InWindowThread {
+            param([string]$Body)
+            $rs = [runspacefactory]::CreateRunspace(); $rs.ApartmentState = 'STA'; $rs.Open()
+            $ps = [powershell]::Create(); $ps.Runspace = $rs
+            try {
+                foreach ($v in $script:ThemedXaml) { $rs.SessionStateProxy.SetVariable($v.Name, $v.Value) }
+                $rs.SessionStateProxy.SetVariable('ThemePalette', $script:ThemePalette)
+                $define = foreach ($f in 'New-XamlWindow', 'Set-ConsoleTheme', 'Set-TitleBarTheme', 'New-ThemeMenu', 'Select-ConsoleTheme', 'Sync-SystemTheme') { "function $f {$((Get-Item "function:$f").ScriptBlock)}" }
+                $out = $ps.AddScript("Add-Type -AssemblyName PresentationFramework`n" + ($define -join "`n") + "`n" + $Body).Invoke()
+                if ($ps.HadErrors) { throw ($ps.Streams.Error | Select-Object -First 1) }
+                $out
+            } finally { $ps.Dispose(); $rs.Dispose() }
+        }
+        function Get-Contrast {
+            param([string]$One, [string]$Other)
+            $light = foreach ($hex in $One, $Other) {
+                $c = foreach ($i in 1, 3, 5) { $v = [Convert]::ToInt32($hex.Substring($i, 2), 16) / 255; if ($v -le 0.03928) { $v / 12.92 } else { [math]::Pow(($v + 0.055) / 1.055, 2.4) } }
+                0.2126 * $c[0] + 0.7152 * $c[1] + 0.0722 * $c[2]
+            }
+            (($light | Measure-Object -Maximum).Maximum + 0.05) / (($light | Measure-Object -Minimum).Minimum + 0.05)
+        }
+    }
+    It 'names the same colours in both themes' {
+        @($script:ThemePalette.Dark.Keys) | Should -Be @($script:ThemePalette.Light.Keys)
+        foreach ($t in 'Light', 'Dark') { foreach ($v in $script:ThemePalette[$t].Values) { $v | Should -Match '^#[0-9A-F]{6}$' } }
+    }
+    It 'leaves no window with a fixed colour, or with a colour the themes do not have' {
+        $script:ThemedXaml.Count | Should -BeGreaterOrEqual 16
+        $styles = [regex]::Matches(($script:ThemedXaml.Value -join "`n"), 'x:Key="(\w+)"').ForEach({ $_.Groups[1].Value })
+        foreach ($v in $script:ThemedXaml) {
+            $text = $v.Value -replace '<DropShadowEffect [^>]*>', ''
+            [regex]::Matches($text, '(?:Background|Foreground|Brush|Fill|Stroke|Value|Color)="(?:#[0-9A-Fa-f]{3,8}|White|Black|\w*Gr[ae]y)"').Value | Should -BeNullOrEmpty -Because "$($v.Name) must follow the theme"
+            @([regex]::Matches($text, '\{(?:Dynamic|Static)Resource (\w+)\}').ForEach({ $_.Groups[1].Value }) | Where-Object { $_ -notin $styles -and -not $script:ThemePalette.Light.Contains($_) }) | Should -BeNullOrEmpty -Because "$($v.Name) uses them"
+            $text | Should -Not -Match ('\{StaticResource (' + (@($script:ThemePalette.Light.Keys) -join '|') + ')\}') -Because 'a static reference keeps the colour it had when the window opened'
+        }
+    }
+    It 'keeps text readable in dark mode' {
+        $c = $script:ThemePalette.Dark
+        $pairs = @(foreach ($t in 'Ink', 'Muted', 'Accent', 'DangerText', 'Warning', 'SuccessText') { foreach ($b in 'Card', 'Canvas', 'SurfaceAlt', 'RowHover', 'AccentSoft') { , @($t, $b) } })
+        $pairs += , @('AccentDark', 'AccentSoft'); $pairs += , @('DangerText', 'DangerSoft'); $pairs += , @('Warning', 'WarningSoft'); $pairs += , @('SuccessText', 'SuccessSoft'); $pairs += , @('Accent', 'SegOn')
+        foreach ($f in 'AccentFill', 'DangerFill', 'SuccessFill') { $pairs += , @('OnFill', $f) }
+        @(foreach ($p in $pairs) { $r = Get-Contrast $c[$p[0]] $c[$p[1]]; if ($r -lt 4.5) { '{0} on {1}: {2:N2}' -f $p[0], $p[1], $r } }) | Should -BeNullOrEmpty
+    }
+    It 'recolours an open window at once, both ways, plain table text included' -Skip:(-not $IsWindows) {
+        $seen = Invoke-InWindowThread @'
+Set-ConsoleTheme 'Light'
+$win = New-XamlWindow $GuiXaml
+$look = { '{0} {1} {2}' -f $win.Background.Color, $win.FindName('Account').Foreground.Color, $win.FindName('Grid').Foreground.Color }
+& $look; Set-ConsoleTheme 'Dark'; & $look; Set-ConsoleTheme 'Light'; & $look
+$win.Close()
+[Windows.SystemColors]::ControlTextBrush.Color.ToString()
+'@
+        $of = { param($Theme, $Name) '#FF' + $script:ThemePalette[$Theme][$Name].Substring(1) }
+        $light = '{0} {1} {2}' -f (& $of 'Light' 'Canvas'), (& $of 'Light' 'Ink'), $seen[3]
+        $seen[0..2] | Should -Be @($light, ('{0} {1} {1}' -f (& $of 'Dark' 'Canvas'), (& $of 'Dark' 'Ink')), $light)
+    }
+    It 'offers light, dark and the Windows setting, and applies and keeps the choice' -Skip:(-not $IsWindows) {
+        $seen = Invoke-InWindowThread @'
+function Resolve-ConsoleTheme { param($Preference) if ($Preference -eq 'System') { $script:Windows } else { $Preference } }
+function Set-ConsoleSetting { param($Name, $Value) $script:Saved = "$Name=$Value" }
+function Update-ThemeButton { }
+$script:Windows = 'Dark'; $script:ThemeChoice = 'System'; Set-ConsoleTheme 'Dark'
+$win = New-XamlWindow $GuiXaml
+$menu = New-ThemeMenu -Button $win.FindName('BtnTheme')
+$name = { param($i) [Windows.Automation.AutomationProperties]::GetName($i) }
+@($menu.Items | ForEach-Object { & $name $_ }) -join ', '
+'ticked: ' + (@($menu.Items | Where-Object { $_.Header.Children[0].Text } | ForEach-Object { & $name $_ }) -join ', ')
+foreach ($i in 0, 1, 2) { $menu.Items[$i].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent)); "$script:Theme $script:Saved" }
+$script:Windows = 'Light'; Sync-SystemTheme; "Windows turned light: $script:Theme"
+Select-ConsoleTheme 'Dark'; Sync-SystemTheme; "chosen dark: $script:Theme"
+$win.Close()
+'@
+        $seen | Should -Be @('Light, Dark, Use Windows setting', 'ticked: Use Windows setting', 'Light Theme=Light', 'Dark Theme=Dark', 'Dark Theme=System', 'Windows turned light: Light', 'chosen dark: Dark')
+    }
+    It 'opens every window in both themes' -Skip:(-not $IsWindows) {
+        Invoke-InWindowThread @'
+foreach ($theme in 'Light', 'Dark') {
+    Set-ConsoleTheme $theme
+    foreach ($v in Get-Variable -Name '*Xaml' | Where-Object { $_.Value -match '^\s*<Window' }) {
+        $win = New-XamlWindow $v.Value
+        if ($win.Background.Color.ToString().Substring(3) -notin $ThemePalette[$theme].Canvas.Substring(1), $ThemePalette[$theme].Card.Substring(1)) { "$($v.Name) in ${theme}: $($win.Background)" }
+        $win.Close()
+    }
+}
+'@ | Should -BeNullOrEmpty
+    }
+    It 'opens in the theme chosen last, otherwise in the one Windows uses' {
+        foreach ($case in @('Dark', 'Dark'), @('light', 'Light'), @('System', 'System'), @('', 'System'), @('nonsense', 'System')) {
+            Mock Get-ConsoleSetting { @{ Theme = $case[0] } }
+            Get-ThemeChoice | Should -BeExactly $case[1]
+        }
+        Mock Get-ItemPropertyValue { 0 }
+        Resolve-ConsoleTheme -Preference 'Light' | Should -Be 'Light'
+        Resolve-ConsoleTheme -Preference '' | Should -Be 'Dark'
+        Resolve-ConsoleTheme -Preference 'nonsense' | Should -Be 'Dark'
+        Mock Get-ItemPropertyValue { 1 }
+        Resolve-ConsoleTheme -Preference 'dark' | Should -BeExactly 'Dark'
+        Resolve-ConsoleTheme -Preference '' | Should -Be 'Light'
+        Mock Get-ItemPropertyValue { throw 'no such value' }
+        Resolve-ConsoleTheme -Preference '' | Should -Be 'Light'
+    }
+    It 'keeps the choice in a settings file, and starts afresh from one it cannot read' {
+        $file = Join-Path $TestDrive 'new folder/settings.json'
+        (Get-ConsoleSetting -Path $file).Count | Should -Be 0
+        Set-ConsoleSetting -Name 'Other' -Value 'kept' -Path $file
+        Set-ConsoleSetting -Name 'Theme' -Value 'Dark' -Path $file
+        $saved = Get-ConsoleSetting -Path $file
+        $saved['Theme'] | Should -Be 'Dark'
+        $saved['Other'] | Should -Be 'kept'
+        foreach ($bad in '{ not json', '[1, 2]', '"text"', '') {
+            Set-Content -LiteralPath $file -Value $bad
+            (Get-ConsoleSetting -Path $file).Count | Should -Be 0
+        }
+        Set-ConsoleSetting -Name 'Theme' -Value 'Light' -Path $file
+        (Get-ConsoleSetting -Path $file)['Theme'] | Should -Be 'Light'
+    }
+}
+
 Describe 'Script hygiene' {
     It 'passes no -replace, -split, -join or -f expression as a method argument other than the last: <Name>' -ForEach @(
         @{ Name = 'Agent365-Bulk-Actions.ps1'; Path = (Join-Path $PSScriptRoot '..\Agent365-Bulk-Actions.ps1') }
@@ -5172,7 +6184,10 @@ Describe 'Starting from a download' -Skip:(-not $IsWindows) {
             param([string]$Folder, [string]$SearchPath)
             $start = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/d /c ""' + (Join-Path $Folder 'Start-Console.cmd') + '""')
             $start.UseShellExecute = $false; $start.RedirectStandardInput = $true; $start.RedirectStandardOutput = $true
+            # A double-click starts it in its own folder, where cmd.exe looks for a program before the system path unless told not to.
+            $start.WorkingDirectory = $Folder
             [void]$start.Environment.Remove('PSExecutionPolicyPreference')
+            [void]$start.Environment.Remove('NoDefaultCurrentDirectoryInExePath')
             if ($SearchPath) { $start.Environment['PATH'] = $SearchPath }
             $run = [Diagnostics.Process]::Start($start)
             $run.StandardInput.Close()
@@ -5181,13 +6196,22 @@ Describe 'Starting from a download' -Skip:(-not $IsWindows) {
             [pscustomobject]@{ Output = $output; Exit = $run.ExitCode }
         }
     }
-    It 'unblocks the folder and starts the console, in a folder with spaces, brackets and an ampersand' {
-        $folder = New-Download 'Agent365 Bulk (1) & main'
+    It 'unblocks the script only and starts the console, in a folder with spaces, brackets, an ampersand and a percent sign' {
+        $folder = New-Download 'Agent365 Bulk (1) & main 100%'
         $null = Invoke-Launcher -Folder $folder
         Get-Content -LiteralPath (Join-Path $folder 'ran.txt') | Should -Be '-Gui'
         Test-FromInternet (Join-Path $folder 'Agent365-Bulk-Actions.ps1') | Should -BeFalse
-        Test-FromInternet (Join-Path $folder 'tools\other.ps1') | Should -BeFalse
-        Test-FromInternet (Join-Path $folder 'Start-Console.cmd') | Should -BeFalse
+        Test-FromInternet (Join-Path $folder 'tools\other.ps1') | Should -BeTrue
+        Test-FromInternet (Join-Path $folder 'Start-Console.cmd') | Should -BeTrue
+    }
+    It 'runs PowerShell from the system path, never a program of the same name placed in its folder' {
+        $folder = New-Download 'planted'
+        foreach ($name in 'pwsh.bat', 'pwsh.cmd', 'where.bat', 'where.cmd') {
+            Set-Content -LiteralPath (Join-Path $folder $name) -Value "@echo $name> `"%~dp0planted.txt`"" -Encoding ascii
+        }
+        $null = Invoke-Launcher -Folder $folder
+        Test-Path -LiteralPath (Join-Path $folder 'planted.txt') | Should -BeFalse
+        Get-Content -LiteralPath (Join-Path $folder 'ran.txt') | Should -Be '-Gui'
     }
     It 'touches nothing when it was started without the rest of the tool, as from inside the ZIP or moved to Downloads' {
         $folder = New-Download 'alone' -NoTool

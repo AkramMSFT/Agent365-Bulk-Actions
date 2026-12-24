@@ -24,6 +24,10 @@
 
     Needs a role that can create agents and manage Conditional Access, such as Global Administrator.
 
+.PARAMETER TenantId
+    The tenant to test in, as an id or domain. It is shown with your account before anything is created, and nothing is written until you
+    confirm it.
+
 .PARAMETER RoundMinutes
     How long to wait for one round to settle.
 
@@ -31,12 +35,14 @@
     Where to save the results as JSON. Tokens and the secret are never written anywhere.
 
 .PARAMETER CleanupOnly
-    Remove everything an earlier run left behind, found by name, and stop.
+    Remove everything an earlier run left behind, found by name, and stop. Each object found by name is listed first and removed only once
+    you confirm, so an object someone else named like the test is never removed without your say.
 
 .EXAMPLE
-    ./tools/Test-ConditionalAccessLive.ps1 -ResultFile ./ca-live.json
+    ./tools/Test-ConditionalAccessLive.ps1 -TenantId contoso.onmicrosoft.com -ResultFile ./ca-live.json
 #>
 param(
+    [string]$TenantId,
     [ValidateRange(5, 60)][int]$RoundMinutes = 15,
     [string]$ResultFile,
     [switch]$CleanupOnly
@@ -205,32 +211,76 @@ function Remove-LivePolicies {
     $Ctx.Policies.Clear()
 }
 
-# Remove everything a run made, found by the name prefix so this also clears up after a run that was killed, and by the ids a run knows so a
-# listing that fails or lags leaves nothing behind. No step may stop the ones after it, and what could not be removed is named.
+# Objects that carry the test's name but that this run did not make: left by a run that was killed, or named like the test by someone else.
+# They are listed and removed only when the person running the test says so; where nobody can answer, they stay.
+function Confirm-LiveLeftovers {
+    param([object[]]$Found)
+    $Found = @($Found | Where-Object { $_ })
+    if ($Found.Count -eq 0) { return @() }
+    Write-Host "`nThese carry the test's name but were not made by this run:" -ForegroundColor Yellow
+    $Found | Select-Object Kind, Name, Id | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
+    if (-not (Test-SignInPromptPossible)) { Write-Warning 'Nobody can confirm their removal here, so they stay. Run this script with -CleanupOnly in a terminal.'; return @() }
+    if ((Read-Host 'Remove these as well? [y/N]') -match '^(y|yes)$') { return $Found }
+    Write-Host '  Left in place.'
+    @()
+}
+
+# Remove what a run made, by the ids it knows, so a listing that fails or lags leaves nothing behind; then what a killed run left, found by
+# the name prefix, once confirmed. Only the agent this run confirmed compromised has its risk dismissed. No step may stop the ones after it,
+# and what could not be removed is named.
 function Remove-LiveObjects {
     param([object]$Ctx)
     Write-Host "`nRemoving everything the test made..." -ForegroundColor Cyan
     $name = "startswith(displayName,'$($script:LivePrefix)')"
-    $list = { param([string]$Uri) try { @(Get-GraphAll -Uri $Uri | ForEach-Object { [string]$_.id }) } catch { Write-Warning "Could not list what to remove: $($_.Exception.Message)"; @() } }
+    $list = {
+        param([string]$Kind, [string]$Uri)
+        try { @(Get-GraphAll -Uri $Uri | ForEach-Object { [pscustomobject]@{ Kind = $Kind; Name = [string]$_.displayName; Id = [string]$_.id } }) }
+        catch { Write-Warning "Could not list what to remove: $($_.Exception.Message)"; @() }
+    }
     $failures = New-Object 'System.Collections.Generic.List[string]'
     $remove = {
         param([string]$What, [string]$Uri, [hashtable]$Headers)
         try { Invoke-Graph -Method DELETE -Uri $Uri -Headers $Headers | Out-Null; Write-Host "  Removed $What" }
         catch { if ("$($_.Exception.Message)" -notmatch 'NotFound|does not exist|404') { $failures.Add($What); Write-Warning "Could not remove $What`: $($_.Exception.Message)" } }
     }
-    $policies = @(try { @(Get-CaPoliciesRaw | Where-Object { ([string]$_.displayName).StartsWith($script:LivePrefix) } | ForEach-Object { [string]$_.id }) } catch { Write-Warning "Could not list policies: $($_.Exception.Message)" })
-    foreach ($id in @($policies + @(if ($Ctx) { $Ctx.Policies.ToArray() }) | Where-Object { $_ } | Select-Object -Unique)) { & $remove "policy $id" "$($script:CaPolicyBase)/$id" $null }
-    $identities = @(@(& $list "https://graph.microsoft.com/beta/servicePrincipals/microsoft.graph.agentIdentity?`$filter=$name&`$select=id") + @(if ($Ctx) { $Ctx.IdentityId }) | Where-Object { $_ } | Select-Object -Unique)
-    if ($identities.Count) {
-        try { Invoke-Graph -Method POST -Uri "$($script:RiskBase)/dismiss" -Body (@{ agentIds = $identities } | ConvertTo-Json) -ContentType 'application/json' | Out-Null } catch { Write-Verbose $_.Exception.Message }
+    $made = @(if ($Ctx) {
+        foreach ($id in @($Ctx.Policies.ToArray())) { [pscustomobject]@{ Kind = 'policy'; Name = ''; Id = [string]$id } }
+        [pscustomobject]@{ Kind = 'agent user'; Name = ''; Id = [string]$Ctx.AgentUserId }
+        [pscustomobject]@{ Kind = 'agent identity'; Name = ''; Id = [string]$Ctx.IdentityId }
+        [pscustomobject]@{ Kind = 'blueprint principal'; Name = ''; Id = [string]$Ctx.BlueprintPrincipal }
+        [pscustomobject]@{ Kind = 'blueprint'; Name = ''; Id = [string]$Ctx.BlueprintObject }
+    }) | Where-Object { $_.Id }
+    $madeIds = @($made | ForEach-Object { $_.Id })
+    $policies = @(try { @(Get-CaPoliciesRaw | Where-Object { ([string]$_.displayName).StartsWith($script:LivePrefix) } | ForEach-Object { [pscustomobject]@{ Kind = 'policy'; Name = [string]$_.displayName; Id = [string]$_.id } }) }
+                  catch { Write-Warning "Could not list policies: $($_.Exception.Message)" })
+    $identities = @(& $list 'agent identity' "https://graph.microsoft.com/beta/servicePrincipals/microsoft.graph.agentIdentity?`$filter=$name&`$select=id,displayName")
+    $identityIds = @($identities | ForEach-Object { $_.Id })
+    $found = @($policies) +
+             @(& $list 'agent user' "https://graph.microsoft.com/beta/users/microsoft.graph.agentUser?`$filter=$name&`$select=id,displayName") +
+             $identities +
+             @(& $list 'blueprint principal' "https://graph.microsoft.com/beta/servicePrincipals?`$filter=$name&`$select=id,displayName" | Where-Object { $identityIds -notcontains $_.Id }) +
+             @(& $list 'blueprint' "https://graph.microsoft.com/beta/applications?`$filter=$name&`$select=id,displayName")
+    $leftovers = @($found | Where-Object { $_ -and $_.Id -and $madeIds -notcontains $_.Id } | Sort-Object Id -Unique)
+    $others = @(Confirm-LiveLeftovers $leftovers)
+    $all = @($made) + $others
+    if ($Ctx -and $Ctx.IdentityId) {
+        try { Invoke-Graph -Method POST -Uri "$($script:RiskBase)/dismiss" -Body (@{ agentIds = @([string]$Ctx.IdentityId) } | ConvertTo-Json) -ContentType 'application/json' | Out-Null } catch { Write-Verbose $_.Exception.Message }
     }
-    $agentUsers = @(@(& $list "https://graph.microsoft.com/beta/users/microsoft.graph.agentUser?`$filter=$name&`$select=id") + @(if ($Ctx) { $Ctx.AgentUserId }) | Where-Object { $_ } | Select-Object -Unique)
-    foreach ($id in $agentUsers) { & $remove "agent user $id" "https://graph.microsoft.com/v1.0/users/$id" $null }
-    foreach ($id in $identities) { & $remove "agent identity $id" "https://graph.microsoft.com/beta/servicePrincipals/$id" $script:OData }
-    foreach ($id in @(& $list "https://graph.microsoft.com/beta/servicePrincipals?`$filter=$name&`$select=id") | Where-Object { $identities -notcontains $_ }) { & $remove "blueprint principal $id" "https://graph.microsoft.com/beta/servicePrincipals/$id" $script:OData }
-    $blueprints = @(@(& $list "https://graph.microsoft.com/beta/applications?`$filter=$name&`$select=id") + @(if ($Ctx) { $Ctx.BlueprintObject }) | Where-Object { $_ } | Select-Object -Unique)
-    foreach ($id in $blueprints) { & $remove "blueprint $id" "https://graph.microsoft.com/beta/applications/$id" $null }
-    if ($failures.Count) { Write-Warning "$($failures.Count) object(s) could not be removed. Run this script again with -CleanupOnly." } else { Write-Host '  Nothing left behind.' -ForegroundColor Green }
+    $uris = @{
+        'policy'              = { param($id) "$($script:CaPolicyBase)/$id" }
+        'agent user'          = { param($id) "https://graph.microsoft.com/v1.0/users/$id" }
+        'agent identity'      = { param($id) "https://graph.microsoft.com/beta/servicePrincipals/$id" }
+        'blueprint principal' = { param($id) "https://graph.microsoft.com/beta/servicePrincipals/$id" }
+        'blueprint'           = { param($id) "https://graph.microsoft.com/beta/applications/$id" }
+    }
+    foreach ($kind in 'policy', 'agent user', 'agent identity', 'blueprint principal', 'blueprint') {
+        foreach ($id in @($all | Where-Object { $_.Kind -eq $kind } | ForEach-Object { $_.Id } | Select-Object -Unique)) {
+            & $remove "$kind $id" (& $uris[$kind] $id) $(if ($kind -in 'agent identity', 'blueprint principal') { $script:OData } else { $null })
+        }
+    }
+    if ($failures.Count) { Write-Warning "$($failures.Count) object(s) could not be removed. Run this script again with -CleanupOnly." }
+    elseif ($others.Count -lt $leftovers.Count) { Write-Host ("  Removed what this run made. {0} object(s) with the test's name were left in place." -f ($leftovers.Count - $others.Count)) -ForegroundColor Yellow }
+    else { Write-Host '  Nothing left behind.' -ForegroundColor Green }
 }
 
 # A newly made object can take a while to be usable everywhere, so writes that depend on one are retried.
@@ -259,7 +309,7 @@ function New-LiveAgent {
     $scope = @{ adminConsentDescription = 'Throwaway agent for a Conditional Access test.'; adminConsentDisplayName = 'Access agent'; id = $scopeId; isEnabled = $true; type = 'User'; value = 'access_agent' }
     Invoke-LiveRetry 'Adding the blueprint scope' { Invoke-Graph -Method PATCH -Uri "https://graph.microsoft.com/v1.0/applications/$($bp.id)" -Headers $script:OData -ContentType 'application/json' -Body (@{ identifierUris = @("api://$($bp.appId)"); api = @{ requestedAccessTokenVersion = 2; oauth2PermissionScopes = @($scope) } } | ConvertTo-Json -Depth 6) | Out-Null }
     Invoke-LiveRetry 'Pre-authorizing the sign-in client' { Invoke-Graph -Method PATCH -Uri "https://graph.microsoft.com/v1.0/applications/$($bp.id)" -Headers $script:OData -ContentType 'application/json' -Body (@{ api = @{ preAuthorizedApplications = @(@{ appId = $script:AzureCliApp; delegatedPermissionIds = @($scopeId) }) } } | ConvertTo-Json -Depth 6) | Out-Null }
-    Invoke-LiveRetry 'Creating the blueprint principal' { Invoke-Graph -Method POST -Uri 'https://graph.microsoft.com/v1.0/servicePrincipals/microsoft.graph.agentIdentityBlueprintPrincipal' -Headers $script:OData -ContentType 'application/json' -Body (@{ appId = $bp.appId } | ConvertTo-Json) | Out-Null }
+    $bpPrincipal = Invoke-LiveRetry 'Creating the blueprint principal' { Invoke-Graph -Method POST -Uri 'https://graph.microsoft.com/v1.0/servicePrincipals/microsoft.graph.agentIdentityBlueprintPrincipal' -Headers $script:OData -ContentType 'application/json' -Body (@{ appId = $bp.appId } | ConvertTo-Json) }
     $secret = Invoke-LiveRetry 'Adding the short-lived secret' { Invoke-Graph -Method POST -Uri "https://graph.microsoft.com/v1.0/applications/$($bp.id)/addPassword" -ContentType 'application/json' -Body (@{ passwordCredential = @{ displayName = 'Conditional Access test'; endDateTime = (Get-Date).ToUniversalTime().AddHours(4).ToString('yyyy-MM-ddTHH:mm:ssZ') } } | ConvertTo-Json) }
     $identity = Invoke-LiveRetry 'Creating the agent identity' { Invoke-Graph -Method POST -Uri 'https://graph.microsoft.com/beta/servicePrincipals/microsoft.graph.agentIdentity' -Headers $script:OData -ContentType 'application/json' -Body (@{ displayName = $label; agentIdentityBlueprintId = $bp.appId; 'sponsors@odata.bind' = @($sponsor) } | ConvertTo-Json) }
     $nick = 'a365catest' + ($Stamp -replace '\D', '')
@@ -269,7 +319,7 @@ function New-LiveAgent {
     foreach ($grant in @(@{ Resource = $graphSp; Scope = 'User.Read' }, @{ Resource = $armSp; Scope = 'user_impersonation' })) {
         Invoke-LiveRetry "Granting $($grant.Scope)" { Invoke-Graph -Method POST -Uri 'https://graph.microsoft.com/v1.0/oauth2PermissionGrants' -ContentType 'application/json' -Body (@{ clientId = $identity.id; consentType = 'AllPrincipals'; resourceId = $grant.Resource; scope = $grant.Scope } | ConvertTo-Json) | Out-Null }
     }
-    [pscustomobject]@{ Tenant = $tenant; MeId = [string]$me.id; Me = [string]$me.userPrincipalName; BlueprintObject = [string]$bp.id; BlueprintApp = [string]$bp.appId; Secret = [string]$secret.secretText
+    [pscustomobject]@{ Tenant = $tenant; MeId = [string]$me.id; Me = [string]$me.userPrincipalName; BlueprintObject = [string]$bp.id; BlueprintPrincipal = [string]$bpPrincipal.id; BlueprintApp = [string]$bp.appId; Secret = [string]$secret.secretText
                        IdentityId = [string]$identity.id; IdentityApp = [string]$identity.appId; AgentUserId = [string]$agentUser.id; AgentUserUpn = [string]$agentUser.userPrincipalName
                        UserToken = ''; UserRefresh = ''; Usable = @(); LastErrors = @{}; Policies = (New-Object 'System.Collections.Generic.List[string]') }
 }
@@ -374,8 +424,12 @@ function Invoke-LiveTest {
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
+if (-not $TenantId) { throw 'Name the tenant to test in with -TenantId (an id or domain). The test writes to it, so it is never taken from a saved sign-in.' }
 
-Connect-GraphSession -DeviceCode -Connect @{ Scopes = @('AgentIdentityBlueprint.Create', 'AgentIdentityBlueprint.ReadWrite.All', 'AgentIdentityBlueprintPrincipal.Create', 'AgentIdentity.Create.All', 'AgentIdUser.ReadWrite.All', 'DelegatedPermissionGrant.ReadWrite.All', 'Application.Read.All', 'Policy.Read.All', 'Policy.ReadWrite.ConditionalAccess', 'IdentityRiskyAgent.ReadWrite.All', 'User.Read'); NoWelcome = $true }
-Write-Host "Signed in as $((Get-MgContext).Account)." -ForegroundColor Green
+Connect-GraphSession -DeviceCode -Connect @{ TenantId = $TenantId; Scopes = @('AgentIdentityBlueprint.Create', 'AgentIdentityBlueprint.ReadWrite.All', 'AgentIdentityBlueprintPrincipal.Create', 'AgentIdentity.Create.All', 'AgentIdUser.ReadWrite.All', 'DelegatedPermissionGrant.ReadWrite.All', 'Application.Read.All', 'Policy.Read.All', 'Policy.ReadWrite.ConditionalAccess', 'IdentityRiskyAgent.ReadWrite.All', 'User.Read'); NoWelcome = $true }
+$context = Get-MgContext
+Write-Host "Signed in as $($context.Account), tenant $($context.TenantId)." -ForegroundColor Green
 if ($CleanupOnly) { Remove-LiveObjects -Ctx $null; return }
+Write-Host 'This creates a throwaway agent, its grants and enforced Conditional Access policies in that tenant, and removes them at the end.' -ForegroundColor Yellow
+if ((Read-Host 'Run the test in this tenant? [y/N]') -notmatch '^(y|yes)$') { Write-Host 'Cancelled. Nothing was created.'; return }
 Invoke-LiveTest -Minutes $RoundMinutes -SaveTo $ResultFile

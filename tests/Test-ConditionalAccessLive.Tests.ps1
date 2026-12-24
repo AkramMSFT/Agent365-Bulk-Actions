@@ -4,6 +4,17 @@ BeforeAll {
 }
 
 Describe 'The live Conditional Access test' {
+    Context 'running it' {
+        It 'needs the tenant named, and writes nothing until the person running it says yes' {
+            $file = Join-Path $PSScriptRoot '..\tools\Test-ConditionalAccessLive.ps1'
+            $text = [IO.File]::ReadAllText($file)
+            $text | Should -Match "if \(-not \`$TenantId\) \{ throw"
+            $text | Should -Match 'TenantId = \$TenantId; Scopes'
+            $at = $text.IndexOf("Run the test in this tenant?")
+            $at | Should -BeGreaterThan 0
+            $text.IndexOf('Invoke-LiveTest -Minutes', $at) | Should -BeGreaterThan $at
+        }
+    }
     Context 'policies stay aimed at the test' {
         It 'refuses a policy that targets everyone' {
             $body = { param($conditions) @{ displayName = "$($script:LivePrefix): x"; conditions = $conditions } }
@@ -59,11 +70,42 @@ Describe 'The live Conditional Access test' {
             Mock Get-CaPoliciesRaw { @(@{ id = 'p-test'; displayName = "$($script:LivePrefix): x" }, @{ id = 'p-real'; displayName = 'A real policy' }) }
             Mock Get-GraphAll { @() }
             Mock Invoke-Graph { if ($Method -eq 'DELETE') { $script:deleted.Add($Uri) } }
+            Mock Test-SignInPromptPossible { $true }
+            Mock Read-Host { 'y' }
         }
-        It 'removes what carries the test name and never anything else' {
+        It 'removes what carries the test name once confirmed, and never anything else' {
             Remove-LiveObjects -Ctx $null
             ($script:deleted -join ' ') | Should -BeLike '*p-test*'
             ($script:deleted -join ' ') | Should -Not -BeLike '*p-real*'
+            Should -Invoke Read-Host -Times 1 -Exactly
+        }
+        It 'leaves what it did not make in place when the answer is no, or when nobody can answer' {
+            Mock Read-Host { 'n' }
+            Remove-LiveObjects -Ctx $null
+            @($script:deleted).Count | Should -Be 0
+            Mock Test-SignInPromptPossible { $false }
+            Mock Write-Warning { }
+            Remove-LiveObjects -Ctx $null
+            @($script:deleted).Count | Should -Be 0
+            Should -Invoke Write-Warning -ParameterFilter { $Message -like '*-CleanupOnly*' }
+        }
+        It 'removes what this run made without asking, and asks about the rest' {
+            Mock Read-Host { 'n' }
+            Mock Get-GraphAll { if ($Uri -like '*agentIdentity*') { @(@{ id = 'i1'; displayName = 'A365 CA live test 1' }, @{ id = 'i-renamed'; displayName = 'A365 CA live test x' }) } else { @() } }
+            $ctx = [pscustomobject]@{ Policies = (New-Object 'System.Collections.Generic.List[string]'); IdentityId = 'i1'; AgentUserId = 'u1'; BlueprintObject = 'b1'; BlueprintPrincipal = 'bp1' }
+            Remove-LiveObjects -Ctx $ctx
+            $all = $script:deleted -join ' '
+            foreach ($id in '/i1', '/u1', '/b1', '/bp1') { $all | Should -BeLike "*$id*" }
+            $all | Should -Not -BeLike '*i-renamed*'
+            $all | Should -Not -BeLike '*p-test*'
+        }
+        It 'dismisses risk only on the agent this run made, never on one found by name' {
+            Mock Get-GraphAll { if ($Uri -like '*agentIdentity*') { @(@{ id = 'i-renamed'; displayName = 'A365 CA live test x' }) } else { @() } }
+            Remove-LiveObjects -Ctx $null
+            Should -Invoke Invoke-Graph -Times 0 -ParameterFilter { $Uri -like '*/dismiss' }
+            $ctx = [pscustomobject]@{ Policies = (New-Object 'System.Collections.Generic.List[string]'); IdentityId = 'i1'; AgentUserId = ''; BlueprintObject = '' }
+            Remove-LiveObjects -Ctx $ctx
+            Should -Invoke Invoke-Graph -Times 1 -Exactly -ParameterFilter { $Uri -like '*/dismiss' -and $Body -like '*i1*' -and $Body -notlike '*i-renamed*' }
         }
         It 'removes the ids a run knows even when listing finds nothing, and dismisses the risk it set' {
             $ctx = [pscustomobject]@{ Policies = (New-Object 'System.Collections.Generic.List[string]'); IdentityId = 'i1'; AgentUserId = 'u1'; BlueprintObject = 'b1' }
