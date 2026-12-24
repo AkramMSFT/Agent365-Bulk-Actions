@@ -1034,7 +1034,7 @@ Describe 'Emails to owners and sponsors (-Notify)' {
         Mock Test-Proceed { $true }
         $script:mails = @()
         Mock Invoke-Graph { if ($Uri -like '*/me/sendMail') { $script:mails += , ($Body | ConvertFrom-Json) } }
-        $OutFile = $null; $DisableIdentity = $false; $Notify = $true; $NotifyReason = ''; $NotifyContact = ''
+        $OutFile = $null; $DisableIdentity = $false; $Notify = $true; $NotifyReason = ''; $NotifyContact = ''; $NotifyCopy = ''
     }
     AfterAll { $script:UserCache = @{}; $script:IdentitySponsorCache = @{}; $script:IdentityOwnerCache = @{} }
     It 'picks each owner and sponsor once, with the part they have in each agent' {
@@ -1128,6 +1128,87 @@ Describe 'Emails to owners and sponsors (-Notify)' {
         $Notify = $false
         Show-NotifyPreview -Packages @(New-Pkg 'T_1' 'Alpha') -Action block
         Should -Invoke Get-NotifyPlan -Times 1 -Exactly
+    }
+    It 'copies every email to the copy address, and tells it about agents with nobody to email' {
+        $NotifyCopy = 'security@contoso.com'
+        $log = @(Invoke-PackageAction -Packages @((New-Pkg 'T_1' 'Alpha' -OwnerId $script:Ada -IdentityId 'ID-1'), (New-Pkg 'P_2' 'Store'), (New-Pkg 'T_3' 'Left' -OwnerId $script:Gone)) -Action block -PassThru)
+        @($script:mails | ForEach-Object { $_.message.toRecipients[0].emailAddress.address }) | Should -Be @('ada@contoso.com', 'ben@contoso.com', 'security@contoso.com')
+        $script:mails[0..1] | ForEach-Object { $_.message.ccRecipients[0].emailAddress.address | Should -Be 'security@contoso.com' }
+        $script:mails[2].message.PSObject.Properties.Name | Should -Not -Contain 'ccRecipients'
+        $script:mails[2].message.subject | Should -Be '2 AI agents were blocked'
+        $script:mails[2].message.body.content | Should -Match '- "Store" \(Copilot Studio\)\. No owner or sponsor was emailed: no owner or sponsor\.'
+        $script:mails[2].message.body.content | Should -Match '- "Left" \(Copilot Studio\)\. No owner or sponsor was emailed: Gone@contoso\.com is disabled\.'
+        $script:mails[2].message.body.content | Should -Not -Match 'You are its'
+        $log.Notified | Should -Be @('ada@contoso.com; ben@contoso.com; security@contoso.com (copy)', 'Nobody: no owner or sponsor; security@contoso.com (copy)', 'Nobody: Gone@contoso.com is disabled; security@contoso.com (copy)')
+        $script:NotifySummary | Should -Be '2 people emailed, copy sent to security@contoso.com, nobody to email about 2 agent(s).'
+    }
+    It 'sends an owner who is the copy address one email, not a copy as well' {
+        $NotifyCopy = 'ADA@contoso.com'
+        $log = Invoke-PackageAction -Packages @(New-Pkg 'T_1' 'Alpha' -OwnerId $script:Ada) -Action block -PassThru
+        $script:mails.Count | Should -Be 1
+        $script:mails[0].message.PSObject.Properties.Name | Should -Not -Contain 'ccRecipients'
+        $log.Notified | Should -Be 'ada@contoso.com'
+    }
+    It 'tells the copy address alone when no agent has anybody to email' {
+        $NotifyCopy = 'security@contoso.com'
+        $log = Invoke-PackageAction -Packages @(New-Pkg 'P_1' 'Store') -Action unblock -PassThru
+        $log.Notified | Should -Be ''; $script:mails.Count | Should -Be 0   # it was not blocked, so nothing changed
+        $log = Invoke-PackageAction -Packages @(New-Pkg 'P_1' 'Store' -Blocked $true) -Action unblock -PassThru
+        $script:mails.Count | Should -Be 1
+        $script:NotifySummary | Should -Be '0 people emailed, copy sent to security@contoso.com, nobody to email about 1 agent(s).'
+    }
+    It 'notes a copy as sent when one of the emails about the agent went out, and as failed or a preview otherwise' {
+        $NotifyCopy = 'security@contoso.com'
+        $two = @(New-Pkg 'T_1' 'Alpha' -OwnerId $script:Ada -IdentityId 'ID-1')
+        Mock Invoke-Graph { if ($Uri -like '*/me/sendMail' -and $Body -like '*ben@*') { throw 'ErrorInvalidRecipients' } }
+        (Invoke-PackageAction -Packages $two -Action block -PassThru).Notified | Should -Be 'ada@contoso.com; ben@contoso.com (failed); security@contoso.com (copy)'
+        Mock Invoke-Graph { if ($Uri -like '*/me/sendMail') { throw 'ErrorInvalidRecipients' } }
+        (Invoke-PackageAction -Packages $two -Action block -PassThru).Notified | Should -Be 'ada@contoso.com (failed); ben@contoso.com (failed); security@contoso.com (copy) (failed)'
+        $script:NotifySummary | Should -Be '0 people emailed, 2 email(s) failed.'
+        Mock Test-Proceed { $false }
+        (Invoke-PackageAction -Packages @(New-Pkg 'P_2' 'Store') -Action block -PassThru).Notified | Should -Be 'Nobody: no owner or sponsor; security@contoso.com (copy) (preview)'
+        $script:NotifySummary | Should -Be ''
+    }
+    It 'names the copy address before the confirmation' {
+        $NotifyCopy = 'security@contoso.com'
+        Mock Out-Host { }
+        Show-NotifyPreview -Packages @((New-Pkg 'T_1' 'Alpha' -OwnerId $script:Ada), (New-Pkg 'P_2' 'Store')) -Action block
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter { $Object -eq 'Every email is copied to security@contoso.com.' }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter { $Object -like '*1 agent(s), so only the copy address is told:' }
+    }
+    It 'takes one email address to copy, only with -Notify' {
+        $tool = Join-Path $PSScriptRoot '..\Agent365-Bulk-Actions.ps1'
+        { . $tool -Block 'x' -NotifyCopy 'security@contoso.com' } | Should -Throw '*go with -Notify.'
+        foreach ($bad in 'security', 'a@contoso.com, b@contoso.com', 'a@contoso.com;b@contoso.com', 'Security <a@contoso.com>', "a@contoso.com`n", "a$([char]27)@contoso.com", 'a@contoso') {
+            { . $tool -Block 'x' -Notify -NotifyCopy $bad } | Should -Throw '-NotifyCopy takes one email address.' -Because $bad
+        }
+    }
+    It 'uses the address saved in the console, and none when the saved value is not an address' {
+        foreach ($case in @('security@contoso.com', 'security@contoso.com'), @('', ''), @($null, ''), @('not an address', ''), @("$('x' * 250)@contoso.com", '')) {
+            Mock Get-ConsoleSetting { @{ NotifyCopy = $case[0] } }
+            Get-SavedNotifyCopy | Should -BeExactly $case[1]
+        }
+    }
+    It 'keeps the confirmation open while the copy address is not an address' {
+        $rs = [runspacefactory]::CreateRunspace(); $rs.ApartmentState = 'STA'; $rs.Open()
+        $ps = [powershell]::Create(); $ps.Runspace = $rs
+        try {
+            $define = foreach ($f in 'New-XamlWindow', 'Set-ConsoleTheme', 'Set-TitleBarTheme', 'Test-ConfirmNotifyCopy') { "function $f {$((Get-Item "function:$f").ScriptBlock)}" }
+            foreach ($v in @{ ThemeXaml = $ThemeXaml; ThemePalette = $script:ThemePalette; Theme = 'Light'; ConfirmXaml = $ConfirmXaml; MailAddressPattern = $script:MailAddressPattern }.GetEnumerator()) { $rs.SessionStateProxy.SetVariable($v.Key, $v.Value) }
+            $got = $ps.AddScript(($define -join "`n") + @'
+
+Add-Type -AssemblyName PresentationFramework
+$win = New-XamlWindow $ConfirmXaml
+foreach ($case in @($true, ''), @($true, ' security@contoso.com '), @($true, 'security'), @($false, 'security')) {
+    $win.FindName('NotifyBox').IsChecked = $case[0]; $win.FindName('NotifyCopyBox').Text = $case[1]
+    Test-ConfirmNotifyCopy $win
+}
+$win.FindName('NotifyCopyNote').Text
+$win.Close()
+'@).Invoke()
+            $ps.Streams.Error | Should -BeNullOrEmpty
+            @($got) | Should -Be @($true, $true, $false, $true, 'Enter one email address, or leave this empty.')
+        } finally { $ps.Dispose(); $rs.Dispose() }
     }
 }
 
@@ -3253,9 +3334,52 @@ Describe 'Local AI agent block: the rule' {
         Get-LocalAgentBlockWarning (New-BlockRow -Paths @('C:\Program Files\WindowsApps\Claude_1.5.0.0_x64__abc\app\claude.exe')) | Should -BeLike 'Installed from the Microsoft Store*'
         Get-LocalAgentBlockWarning (New-BlockRow) | Should -Be ''
     }
+    It 'warns that Defender may not stop files of a trusted publisher, and says how many of them there are' {
+        $row = New-BlockRow
+        $id = $row.DeviceId
+        Mock Invoke-HuntingQuery { $script:factQuery = $Query; @([pscustomobject]@{ DeviceId = $id.ToUpperInvariant(); FolderPath = 'c:\users\ALICE\AppData\Local\Programs\Ollama\ollama.exe'; SHA1 = 'ab'; Signer = "Contoso$([char]27) Ltd" }) }
+        $facts = Get-LocalAgentFileFacts -Rows @($row)
+        $script:factQuery | Should -BeLike ('*DeviceId in ("{0}") and FileName in~ ("ollama.exe", "llama-server.exe")*' -f $id)
+        $script:factQuery | Should -BeLike '*DeviceFileCertificateInfo*tobool(IsTrusted)*'
+        Get-LocalAgentBlockWarning -Row $row -Facts $facts | Should -BeLike '1 of its 2 files are signed by a trusted publisher (Contoso? Ltd).*may only raise alerts*'
+        Get-LocalAgentBlockWarning -Row (New-BlockRow -Paths $row.Evidence.Processes[0].Path) -Facts $facts | Should -BeLike 'Its files are signed by a trusted publisher (Contoso? Ltd).*'
+        Get-LocalAgentBlockWarning -Row (New-BlockRow -DeviceId 'another') -Facts $facts | Should -Be ''
+    }
+    It 'warns that a file without a hash cannot be quarantined, and stays quiet for an unsigned file with one' {
+        $row = New-BlockRow
+        $fact = { param($Hash) [pscustomobject]@{ Hash = $Hash; Signer = '' } }
+        $facts = @{}; foreach ($p in $row.Evidence.Processes.Path) { $facts["$($row.DeviceId)|$p".ToLowerInvariant()] = & $fact '' }
+        Get-LocalAgentBlockWarning -Row $row -Facts $facts | Should -BeLike 'Defender recorded no hash for its files, and the rule can only quarantine a file by its hash.*'
+        $facts["$($row.DeviceId)|$($row.Evidence.Processes[0].Path)".ToLowerInvariant()] = & $fact 'ab'
+        Get-LocalAgentBlockWarning -Row $row -Facts $facts | Should -BeLike 'Defender recorded no hash for 1 of its 2 files,*'
+        $facts["$($row.DeviceId)|$($row.Evidence.Processes[1].Path)".ToLowerInvariant()] = & $fact 'cd'
+        Get-LocalAgentBlockWarning -Row $row -Facts $facts | Should -Be ''
+    }
+    It 'gives both reasons for a signed Store app' {
+        $row = New-BlockRow -Paths 'C:\Program Files\WindowsApps\Claude_1.5.0.0_x64__abc\app\claude.exe'
+        $w = Get-LocalAgentBlockWarning -Row $row -Facts @{ "$($row.DeviceId)|c:\program files\windowsapps\claude_1.5.0.0_x64__abc\app\claude.exe" = [pscustomobject]@{ Hash = 'ab'; Signer = 'Contoso' } }
+        $w | Should -BeLike 'Its files are signed by a trusted publisher (Contoso)*Installed from the Microsoft Store.*'
+    }
+    It 'says so when Defender cannot be asked about the files, and asks nothing when there is no file' {
+        Mock Invoke-HuntingQuery { throw 'Advanced Hunting query failed (403).' }
+        $facts = Get-LocalAgentFileFacts -Rows @(New-BlockRow)
+        $facts | Should -BeNullOrEmpty
+        Get-LocalAgentBlockWarning -Row (New-BlockRow) -Facts $facts | Should -BeLike 'What Defender knows of its files could not be read.*'
+        (Get-LocalAgentFileFacts -Rows @(New-BlockRow -Paths @())).Count | Should -Be 0
+        Should -Invoke Invoke-HuntingQuery -Times 1 -Exactly
+    }
+    It 'warns for a device that does not run Windows, by what Defender knows or by the path' {
+        $mac = New-BlockRow -Paths '/Applications/Ollama.app/Contents/MacOS/Ollama'
+        Get-LocalAgentBlockWarning -Row $mac -Facts $null | Should -BeLike 'The device does not run Windows. Defender stops and quarantines files on Windows only.*'
+        $mac.Evidence | Add-Member -NotePropertyName Device -NotePropertyValue ([pscustomobject]@{ OSPlatform = 'macOS' })
+        Get-LocalAgentBlockWarning $mac | Should -BeLike 'The device does not run Windows (it runs macOS).*'
+        $mac.Evidence.Device.OSPlatform = 'Windows11'
+        Get-LocalAgentBlockWarning $mac | Should -Be ''
+    }
     It 'says in the details whether the tool can be blocked, and why not' {
         $line = { param($Row) @(Get-EndpointAiDetailRows $Row | Where-Object { $_.Section -eq 'Overview' -and $_.Item -eq 'Block' })[0].Info }
-        & $line (New-BlockRow) | Should -BeLike 'Can be blocked*'
+        & $line (New-BlockRow) | Should -Be 'Can be blocked: Block on this device stops and quarantines its files on this device only.'
+        & $line (New-BlockRow -Paths '/opt/ollama') | Should -BeLike 'Can be blocked:*The device does not run Windows.*'
         & $line (New-BlockRow -ToolKey 'mcp-server' -Tool 'MCP server (local)') | Should -BeLike 'Cannot be blocked. It is not a program*'
         & $line (New-BlockRow -Paths @()) | Should -BeLike 'Cannot be blocked.*nothing to match*'
     }
