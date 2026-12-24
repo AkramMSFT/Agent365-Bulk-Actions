@@ -49,6 +49,10 @@
   Preview a block by display name or package id (P_ or T_). Remove -WhatIf to apply; -Undo <log> reverses it.
 
 .EXAMPLE
+  .\Agent365-Bulk-Actions.ps1 -Block "Contoso HR Agent" -Notify -NotifyReason "Policy review" -NotifyContact ai-admins@contoso.com
+  Block an agent, then email its owners and sponsors from your own mailbox. Works with every mode that blocks or unblocks.
+
+.EXAMPLE
   .\Agent365-Bulk-Actions.ps1 -Select -AgentsOnly
   Pick agents from a grid (or numbered menu) and block them.
 
@@ -88,6 +92,10 @@
 .EXAMPLE
   .\Agent365-Bulk-Actions.ps1 -AgentPolicyHits -HitDays 14
   Which DLP rules matched and which DLP or Insider Risk alerts were raised on which agent in the last 7, 14 or 30 days. -ForAgent <name> limits it; -IncludeUnattributed also lists hits that name only a person.
+
+.EXAMPLE
+  .\Agent365-Bulk-Actions.ps1 -CatalogTools -ToolKind Plugin -OnDevices
+  Plugins, skills and MCP servers in the catalog, and which can be blocked with -Block. -OnDevices adds those of local agents on Defender-onboarded devices, and says which of their MCP servers are in the registry.
 
 .EXAMPLE
   .\Agent365-Bulk-Actions.ps1 -McpAccess -McpDays 14
@@ -140,7 +148,26 @@ param(
     [switch]$List,
 
     [Parameter(ParameterSetName = 'List')]
-    [switch]$RiskIndicators,                  # Defender's posture risk indicators per agent: active threat, weak instructions, privileged access...
+    [switch]$RiskIndicators,                  # Defender's risk level per agent, with the indicators and recommendations behind it, and Entra's risk detections
+
+    [Parameter(ParameterSetName = 'List')]
+    [switch]$PendingRequests,                 # agents waiting for an administrator: requests to publish, update, activate or get access
+
+    [Parameter(ParameterSetName = 'List')]
+    [string[]]$ApproveRequest,                # approve the pending requests of these agents (names or ids); see -Template and -AvailableTo
+
+    [Parameter(ParameterSetName = 'List')]
+    [string[]]$RejectRequest,                 # reject the pending requests to publish or update these agents (names or ids)
+
+    [Parameter(ParameterSetName = 'List')]
+    [ValidateLength(0, 500)]
+    [string]$Comment,                         # ApproveRequest, RejectRequest: a note for the requester
+
+    [Parameter(ParameterSetName = 'List')]
+    [switch]$PolicyTemplates,                 # the policy templates of the tenant; with -Template, the policies in one
+
+    [Parameter(ParameterSetName = 'List')]
+    [string]$Template,                        # policy template (name or id): applied by ApproveRequest, shown by PolicyTemplates
 
     [Parameter(ParameterSetName = 'Block', Mandatory, Position = 0)]
     [string[]]$Block,                         # one or more P_ or T_ ids, or display names
@@ -174,7 +201,7 @@ param(
     [switch]$Inventory,                      # one row per agent with kind, owner, tools, MCP servers, sharing (use -OutFile for csv/json)
 
     [Parameter(ParameterSetName = 'Inventory')]
-    [switch]$Deep,                           # inventory: also read usage and availability per agent (one call each)
+    [switch]$Deep,                           # inventory: also read usage, availability, the skills and MCP servers in the package (one call per agent) and the tools called
 
     [Parameter(ParameterSetName = 'Inventory')]
     [switch]$WithPermissions,                # inventory: also list each agent identity's Entra permissions
@@ -203,14 +230,17 @@ param(
     [string[]]$Restrict,                     # agents (names or ids) whose availability to narrow or reopen
 
     [Parameter(ParameterSetName = 'Restrict')]
+    [Parameter(ParameterSetName = 'List')]
     [ValidateSet('None', 'Some', 'All')]
-    [string]$AvailableTo = 'None',           # Restrict: who the agents stay available to
+    [string]$AvailableTo = 'None',           # Restrict: who the agents stay available to. ApproveRequest: who can use the approved agents
 
     [Parameter(ParameterSetName = 'Restrict')]
-    [string[]]$AllowUsers,                   # Restrict -AvailableTo Some: users (UPN or id)
+    [Parameter(ParameterSetName = 'List')]
+    [string[]]$AllowUsers,                   # -AvailableTo Some: users (UPN or id)
 
     [Parameter(ParameterSetName = 'Restrict')]
-    [string[]]$AllowGroups,                  # Restrict -AvailableTo Some: groups (name or id)
+    [Parameter(ParameterSetName = 'List')]
+    [string[]]$AllowGroups,                  # -AvailableTo Some: groups (name or id)
 
     [Parameter(ParameterSetName = 'Restrict')]
     [switch]$OwnerOnly,                      # Restrict: keep each agent available to its own owner and nobody else
@@ -235,6 +265,9 @@ param(
 
     [Parameter(ParameterSetName = 'DismissRisk', Mandatory)]
     [string[]]$DismissRisk,                  # dismiss the Entra ID Protection risk of these agents' identities
+
+    [Parameter(ParameterSetName = 'DismissRisk')]
+    [switch]$ConfirmSafe,                    # DismissRisk: confirm the agents as safe instead, which tells Entra the risk was a false alarm
 
     [Parameter(ParameterSetName = 'Compromise')]
     [Parameter(ParameterSetName = 'DismissRisk')]
@@ -331,6 +364,14 @@ param(
 
     [switch]$Impact,                          # show active users, sessions and last use for each target before acting
 
+    [switch]$Notify,                          # block and unblock: email the owners and sponsors of the agents that changed, from your own mailbox
+
+    [ValidateLength(0, 500)]
+    [string]$NotifyReason,                    # Notify: why, in the email
+
+    [ValidateLength(0, 200)]
+    [string]$NotifyContact,                   # Notify: who to contact with questions. An email address also receives the replies. Default: reply to you
+
     [string]$OutFile,                         # write a per-agent result log (.csv or .json)
 
     [Parameter(ParameterSetName = 'Stale')]
@@ -342,8 +383,9 @@ param(
 
     [Parameter(ParameterSetName = 'EndpointAi')]
     [Parameter(ParameterSetName = 'BlockLocalAgent')]
+    [Parameter(ParameterSetName = 'List')]
     [ValidateRange(1, 30)]
-    [int]$EndpointDays = 30,                # Endpoint AI: days of endpoint telemetry to read (Defender keeps about 30)
+    [int]$EndpointDays = 30,                # Endpoint AI, catalog tools with -OnDevices: days of endpoint telemetry to read (Defender keeps about 30)
 
     [Parameter(ParameterSetName = 'EndpointAi')]
     [Parameter(ParameterSetName = 'BlockLocalAgent', Mandatory)]
@@ -384,6 +426,16 @@ param(
 
     [Parameter(ParameterSetName = 'UnblockLocalAgent', Mandatory)]
     [string[]]$UnblockLocalAgent,           # remove the block rule of these local AI agents (names, wildcards allowed) on the devices in -ForDevice
+
+    [Parameter(ParameterSetName = 'List')]
+    [switch]$CatalogTools,                  # plugins, skills and MCP servers in the catalog, and which of them can be blocked
+
+    [Parameter(ParameterSetName = 'List')]
+    [ValidateSet('All', 'Plugin', 'Skill', 'McpServer')]
+    [string]$ToolKind = 'All',              # catalog tools: only this kind
+
+    [Parameter(ParameterSetName = 'List')]
+    [switch]$OnDevices,                     # catalog tools: also the skills, plugins and MCP servers of local agents on devices onboarded to Defender for Endpoint
 
     [Parameter(ParameterSetName = 'McpAccess', Mandatory)]
     [switch]$McpAccess,                     # which agent may reach, sets up and calls which MCP server, and whether Conditional Access blocks it
@@ -444,10 +496,21 @@ if ($Action -eq 'assign' -and $PSCmdlet.ParameterSetName -ne 'Accountability') {
 if ($Action -eq 'reassign' -and $PSCmdlet.ParameterSetName -ne 'Ownerless') { throw '-Action reassign is only valid with -Ownerless. Use -Reassign <agents> -To <user> for manual assignment.' }
 if (($IncludeSharedBlueprint -or $GrantMissing -or $FromBlueprintGrant) -and $Via -ne 'Permission') { throw '-IncludeSharedBlueprint, -GrantMissing and -FromBlueprintGrant go with -Via Permission.' }
 if (($ExceptMcp -or $GrantMissing) -and @($BlockMcp | ForEach-Object { $_ -split '\s*[,;]\s*' }) -notcontains 'All') { throw '-ExceptMcp and -GrantMissing go with -BlockMcp All.' }
+if (($NotifyReason -or $NotifyContact) -and -not $Notify) { throw '-NotifyReason and -NotifyContact go with -Notify.' }
+if ($Notify -and $PSCmdlet.ParameterSetName -notin 'Block', 'Unblock', 'Select', 'FromCsv', 'Stale', 'Risky', 'Policy', 'Undo') { throw '-Notify goes with a mode that blocks or unblocks agents.' }
 # Reading packages and changing who can use them are on v1.0. Block, unblock and reassign exist only on beta
 # (v1.0 answers "Resource not found for the segment 'block'").
 $Base = 'https://graph.microsoft.com/v1.0/copilot/admin/catalog/packages'
 $BaseBeta = 'https://graph.microsoft.com/beta/copilot/admin/catalog/packages'
+
+# The address of one catalog package, or of an action on it. The id is checked and escaped, so it stays one segment of the path.
+function Get-PackageUri {
+    param([string]$Id, [string]$Root = $Base, [string]$Action)
+    if ($Id -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') { throw "Unexpected package id: $Id" }
+    $uri = '{0}/{1}' -f $Root, [uri]::EscapeDataString($Id)
+    if ($Action) { $uri += "/$Action" }
+    $uri
+}
 
 # Advanced Hunting keeps ~30 days, so an agent last seen before the cutoff can only be found when
 # the cutoff is inside that window. At 30+ days only "no activity at all in the window" is provable.
@@ -547,8 +610,8 @@ function Set-SignInMethod {
     param([string]$Method)
     $f = Get-SignInMethodPath
     try {
-        if ($Method -eq 'devicecode') { Set-Content -LiteralPath $f -Value 'devicecode' -Encoding ascii }
-        else { Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue }
+        if ($Method -eq 'devicecode') { Set-Content -LiteralPath $f -Value 'devicecode' -Encoding ascii -WhatIf:$false }
+        else { Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue -WhatIf:$false }
     } catch { Write-Verbose $_.Exception.Message }
 }
 
@@ -654,6 +717,12 @@ if ($PSCmdlet.ParameterSetName -eq 'UnblockLocalAgent') { $scopes = @('CustomDet
 if ($PSCmdlet.ParameterSetName -eq 'CaCheck') { $scopes = @('CopilotPackages.Read.All', 'Policy.Read.All', 'IdentityRiskyAgent.Read.All', 'Application.Read.All', 'AgentIdentity.Read.All', 'ThreatHunting.Read.All', 'User.Read.All') }
 if ($PSCmdlet.ParameterSetName -eq 'Undo' -and (Test-Path -LiteralPath $Undo) -and ((Get-Content -Raw -LiteralPath $Undo) -match 'blocklocalagent')) { $scopes += 'CustomDetection.ReadWrite.All' }
 if ($PSCmdlet.ParameterSetName -eq 'AgentUsers') { $scopes = @('CopilotPackages.Read.All', 'ThreatHunting.Read.All', 'User.Read.All') }
+if ($CatalogTools -and $OnDevices) { $scopes += 'ThreatHunting.Read.All' }
+if ($ApproveRequest -or $RejectRequest) {
+    $scopes = @('CopilotPackages.ReadWrite.All')
+    if ($AllowUsers) { $scopes += 'User.Read.All' }
+    if ($AllowGroups) { $scopes += 'Group.Read.All' }
+}
 if ($PSCmdlet.ParameterSetName -eq 'McpAccess') { $scopes = @('CopilotPackages.Read.All', 'ThreatHunting.Read.All', 'DelegatedPermissionGrant.Read.All', 'Application.Read.All', 'AgentIdentity.Read.All', 'User.Read.All', 'Policy.Read.All') }
 if ($PSCmdlet.ParameterSetName -in 'BlockMcp', 'UnblockMcp') { $scopes = @('CopilotPackages.Read.All', 'ThreatHunting.Read.All', 'DelegatedPermissionGrant.Read.All', 'Application.Read.All', 'AgentIdentity.Read.All', 'User.Read.All', 'Policy.Read.All', 'Policy.ReadWrite.ConditionalAccess') }
 # Which write permission a permission change needs (a grant, a blueprint's inheritance, a Conditional Access fallback) is known
@@ -662,6 +731,7 @@ if ($PSCmdlet.ParameterSetName -in 'BlockMcp', 'UnblockMcp' -and $Via -eq 'Permi
 if ($PSCmdlet.ParameterSetName -eq 'Undo' -and (Test-Path -LiteralPath $Undo) -and ((Get-Content -Raw -LiteralPath $Undo) -match 'revokemcpscope|grantmcpscope')) { $scopes += 'DelegatedPermissionGrant.ReadWrite.All', 'Application.Read.All', 'AgentIdentity.Read.All', 'User.Read.All' }
 if ($PSCmdlet.ParameterSetName -eq 'Undo' -and (Test-Path -LiteralPath $Undo) -and ((Get-Content -Raw -LiteralPath $Undo) -match 'revokemcpinherit|grantmcpinherit')) { $scopes += 'AgentIdentityBlueprint.ReadWrite.All', 'Application.Read.All' }
 if ($RevokeSessions) { $scopes += 'User.RevokeSessions.All', 'User.Read.All', 'Application.Read.All', 'AgentIdentity.Read.All' }
+if ($Notify) { $scopes += 'User.Read.All', 'AgentIdentity.Read.All'; if (-not $readOnly -and -not $WhatIfPreference) { $scopes += 'Mail.Send' } }
 if ($PSCmdlet.ParameterSetName -eq 'Undo' -and (Test-Path -LiteralPath $Undo) -and ((Get-Content -Raw -LiteralPath $Undo) -match 'blockmcp')) { $scopes += 'Policy.Read.All', 'Policy.ReadWrite.ConditionalAccess', 'Application.Read.All', 'User.Read.All' }
 if ($PSCmdlet.ParameterSetName -eq 'PolicyHits') { $scopes = @('CopilotPackages.Read.All', 'ThreatHunting.Read.All', 'SecurityAlert.Read.All', 'User.Read.All', 'AgentIdentity.Read.All', 'Application.Read.All') }
 if (-not $ClientId -and $env:A365_BULK_ACTIONS_CLIENT_ID) { $ClientId = $env:A365_BULK_ACTIONS_CLIENT_ID }
@@ -760,8 +830,14 @@ function Format-GraphError {
 }
 
 # Graph call with retry on throttling (429) and transient 5xx, honouring Retry-After.
+# The token goes with every call, so a call goes only to Microsoft Graph, whatever a next-page link or other service data says.
+# A path segment of . or .. would be resolved away before sending, so an id holding one could move a write to another endpoint.
+$script:GraphUriPattern = '^https://graph\.microsoft\.com/(v1\.0|beta)/'
+$script:DotSegmentPattern = '(?i)/(\.|%2e){1,2}(/|\?|#|$)'
 function Invoke-Graph {
-    param([string]$Method = 'GET', [string]$Uri, [string]$Body, [string]$ContentType, [hashtable]$Headers)
+    param([string]$Method = 'GET', [string]$Uri, [string]$Body, [string]$ContentType, [hashtable]$Headers, [switch]$Once)
+    if ($Uri -notmatch $script:GraphUriPattern) { throw "Refusing a request outside Microsoft Graph: $Uri" }
+    if (($Uri -split '[?#]', 2)[0] -match $script:DotSegmentPattern) { throw "Refusing a request whose path holds a . or .. segment: $Uri" }
     $call = @{ Method = $Method; Uri = $Uri }
     if ($Body) { $call['Body'] = $Body; $call['ContentType'] = $ContentType }
     if ($Headers) { $call['Headers'] = $Headers }
@@ -773,7 +849,9 @@ function Invoke-Graph {
             $detail = "$($_.ErrorDetails.Message)"
             # The package service throttles with 424 "Too Many Requests" instead of 429. Any other 424 is a real dependency failure.
             $throttled = $code -ne 424 -or $detail -match 'Too Many Requests' -or -not $detail
-            if ($code -notin 424, 429, 502, 503, 504 -or -not $throttled -or $attempt -ge 5) {
+            # -Once is for a change of several steps, which may have been done in part when the answer is an error: only a refusal to start is sent again.
+            $again = if ($Once) { @(429) } else { 424, 429, 502, 503, 504 }
+            if ($code -notin $again -or -not $throttled -or $attempt -ge 5) {
                 if ($detail) { throw (Format-GraphError -Summary $_.Exception.Message -Detail ($detail -replace '\r?\n', ' ').Trim()) }
                 throw
             }
@@ -807,6 +885,8 @@ function ConvertTo-CatalogPackage {
     $isMap = $Package -is [System.Collections.IDictionary]
     $type = [string]$Package.type
     if ($script:PackageTypeAliases.ContainsKey($type)) { $Package.type = $script:PackageTypeAliases[$type] }
+    # Makers name their agents, and the name is printed in many progress lines, so characters a terminal acts on are taken out here.
+    if ($Package.displayName -is [string] -and $Package.displayName -match $script:ConsoleUnsafePattern) { $Package.displayName = Get-ConsoleSafeText $Package.displayName }
     $hasOwnerId = if ($isMap) { $Package.Contains('ownerId') } else { $Package.PSObject.Properties.Name -contains 'ownerId' }
     if (-not $hasOwnerId) {
         $user = @($Package.owners | Where-Object { [string]$_.resourceType -eq 'user' -and $_.resourceId } | Select-Object -First 1)
@@ -854,7 +934,7 @@ function Resolve-Packages {
     $resolved = foreach ($n in $Names) {
         $map = if ($n -match '^[PT]_') { $byId } else { $byName }
         $hit = $map[$n]
-        if (-not $hit) { throw "No package matching '$n'. Run -List to see names/ids." }
+        if (-not $hit) { throw "No package matching '$n'. Run -List to see names/ids. A plugin, skill or MCP server that holds no Copilot agent is listed by -CatalogTools and can be blocked only under Agents > Tools in the Microsoft 365 admin center." }
         if ($hit.Count -gt 1) { throw "Multiple packages named '$n'. Use the exact package id instead." }
         $hit[0]
     }
@@ -876,6 +956,7 @@ function Get-Distinct {
 # A time as yyyy-MM-dd HH:mm, or an empty string when there is none.
 function Format-When {
     param($Time)
+    if ($Time -is [datetimeoffset]) { $Time = $Time.DateTime }   # PowerShell cannot cast one to the other
     if ($Time) { ([datetime]$Time).ToString('yyyy-MM-dd HH:mm') } else { '' }
 }
 
@@ -886,9 +967,9 @@ function Get-LogTimestamp { (Get-Date).ToUniversalTime().ToString('o') }
 function New-UserInfo {
     param([string]$Id, $Body)
     if ($Body) {
-        [pscustomobject]@{ Id = $Body.id; Upn = $Body.userPrincipalName; Name = $Body.displayName; Exists = $true; Enabled = [bool]$Body.accountEnabled; IsAgent = [bool]("$($Body.'@odata.type')" -match 'agentUser') }
+        [pscustomobject]@{ Id = $Body.id; Upn = $Body.userPrincipalName; Mail = [string]$Body.mail; Name = $Body.displayName; Exists = $true; Enabled = [bool]$Body.accountEnabled; IsAgent = [bool]("$($Body.'@odata.type')" -match 'agentUser') }
     } else {
-        [pscustomobject]@{ Id = $Id; Upn = ''; Name = ''; Exists = $false; Enabled = $false; IsAgent = $false }
+        [pscustomobject]@{ Id = $Id; Upn = ''; Mail = ''; Name = ''; Exists = $false; Enabled = $false; IsAgent = $false }
     }
 }
 
@@ -966,7 +1047,7 @@ function Initialize-UserCache {
     $need = @($Ids | Where-Object { $_ -match $script:GuidPattern -and $_ -ne '00000000-0000-0000-0000-000000000000' } |
               ForEach-Object { $_.ToLowerInvariant() } | Get-Distinct | Where-Object { -not $script:UserCache.ContainsKey($_) })
     if ($need.Count -eq 0) { return }
-    $reqs = @($need | ForEach-Object { @{ id = $_; method = 'GET'; url = "/users/$_`?`$select=id,displayName,userPrincipalName,accountEnabled" } })
+    $reqs = @($need | ForEach-Object { @{ id = $_; method = 'GET'; url = "/users/$_`?`$select=id,displayName,userPrincipalName,mail,accountEnabled" } })
     $res = Invoke-GraphBatch -Requests $reqs -Activity 'Resolving users'
     foreach ($id in $need) {
         $r = $res[$id]
@@ -1020,7 +1101,7 @@ function Get-UserInfo {
     $key = $IdOrUpn.ToLowerInvariant()
     if ($script:UserCache.ContainsKey($key)) { return $script:UserCache[$key] }
     try {
-        $u = Invoke-Graph -Uri ("https://graph.microsoft.com/v1.0/users/{0}?`$select=id,displayName,userPrincipalName,accountEnabled" -f [uri]::EscapeDataString($IdOrUpn))
+        $u = Invoke-Graph -Uri ("https://graph.microsoft.com/v1.0/users/{0}?`$select=id,displayName,userPrincipalName,mail,accountEnabled" -f [uri]::EscapeDataString($IdOrUpn))
         $info = New-UserInfo $IdOrUpn $u
     } catch {
         # Only a user Graph says is not there is remembered as missing; a throttled or failed lookup is tried again next time.
@@ -1144,7 +1225,7 @@ function Show-OwnerPreview {
     param([object[]]$Items)
     $Items | Select-Object @{ n = 'agent'; e = { $_.DisplayName } }, @{ n = 'platform'; e = { $_.Platform } },
         @{ n = 'why'; e = { $_.Reason } }, @{ n = 'currentOwner'; e = { $_.CurrentOwner } },
-        @{ n = 'status'; e = { $_.State } }, @{ n = 'proposedOwner'; e = { $_.Proposed } }, @{ n = 'basis'; e = { $_.Source } }, Id |
+        @{ n = 'status'; e = { $_.State } }, @{ n = 'proposedOwner'; e = { $_.Proposed } }, @{ n = 'basis'; e = { $_.Source } }, Id | ConvertTo-ConsoleSafe |
         Format-Table -AutoSize -Wrap | Out-Host
 }
 
@@ -1163,7 +1244,7 @@ function Invoke-OwnerReassign {
         if (-not (Test-Proceed ("{0} -> {1}" -f $i.DisplayName, $i.NewOwnerUpn) 'Reassign')) { $rec.Result = 'WhatIf' }
         else {
             try {
-                Invoke-Graph -Method POST -Uri "$BaseBeta/$([uri]::EscapeDataString([string]$i.Id))/reassign" -Body (@{ userId = $i.NewOwnerId } | ConvertTo-Json) -ContentType 'application/json' | Out-Null
+                Invoke-Graph -Method POST -Uri (Get-PackageUri -Id $i.Id -Root $BaseBeta -Action 'reassign') -Body (@{ userId = $i.NewOwnerId } | ConvertTo-Json) -ContentType 'application/json' | Out-Null
                 Write-Host ("  OK   {0}  ->  {1}" -f $i.DisplayName, $i.NewOwnerUpn) -ForegroundColor Green
                 $rec.Result = 'Done'; $ok++
             } catch {
@@ -1268,7 +1349,7 @@ function Invoke-AvailabilityChange {
             IncludeDeployment = [bool]$IncludeDeployment; NewAvailableTo = $target.Available; NewAllowed = ''; Result = ''; Error = ''
         }
         try {
-            $prev = Get-AccessState (Invoke-Graph -Uri "$Base/$($p.id)")
+            $prev = Get-AccessState (Invoke-Graph -Uri (Get-PackageUri -Id $p.id))
             $rec.WasAvailableTo = $prev.AvailableTo; $rec.WasAllowed = ConvertTo-Json -InputObject @($prev.Allowed) -Compress
             $rec.WasDeployedTo = $prev.DeployedTo;   $rec.WasAcquire = ConvertTo-Json -InputObject @($prev.Acquire) -Compress
             $entities = @($Entities)
@@ -1287,7 +1368,7 @@ function Invoke-AvailabilityChange {
             elseif (-not (Test-Proceed ("{0} -> {1}" -f $p.displayName, (Get-AccessLabel $target.Available)) 'Change who can use')) { $rec.Result = 'WhatIf' }
             else {
                 $body = New-AccessPatchBody -AvailableTo $target.Available -Allowed $entities -DeployedTo $target.Deployed -Acquire $entities -IncludeDeployment:$IncludeDeployment
-                Invoke-Graph -Method PATCH -Uri "$Base/$($p.id)" -Body ($body | ConvertTo-Json -Depth 5) -ContentType 'application/json' | Out-Null
+                Invoke-Graph -Method PATCH -Uri (Get-PackageUri -Id $p.id) -Body ($body | ConvertTo-Json -Depth 5) -ContentType 'application/json' | Out-Null
                 Write-Host ("  OK   {0}  ->  {1}{2}" -f $p.displayName, (Get-AccessLabel $target.Available), $(if ($rec.NewAllowed) { " ($($rec.NewAllowed))" } else { '' })) -ForegroundColor Green
                 $rec.Result = 'Done'; $ok++
             }
@@ -1317,7 +1398,7 @@ function Invoke-AccessRestore {
             $body = New-AccessPatchBody -AvailableTo ([string]$r.WasAvailableTo) -Allowed $allowed -DeployedTo ([string]$r.WasDeployedTo) -Acquire $acquire -IncludeDeployment:$deploy
             if (-not (Test-Proceed ("{0} -> {1}" -f $r.DisplayName, (Get-AccessLabel $r.WasAvailableTo)) 'Restore who can use')) { $rec.Result = 'WhatIf' }
             else {
-                Invoke-Graph -Method PATCH -Uri "$Base/$([uri]::EscapeDataString([string]$r.Id))" -Body ($body | ConvertTo-Json -Depth 5) -ContentType 'application/json' | Out-Null
+                Invoke-Graph -Method PATCH -Uri (Get-PackageUri -Id $r.Id) -Body ($body | ConvertTo-Json -Depth 5) -ContentType 'application/json' | Out-Null
                 Write-Host ("  OK   {0}  restored to {1}" -f $r.DisplayName, (Get-AccessLabel $r.WasAvailableTo)) -ForegroundColor Green
                 $rec.Result = 'Done'; $ok++
             }
@@ -1422,7 +1503,7 @@ function Show-AccountabilityPreview {
     param([object[]]$Items)
     $Items | Select-Object @{ n = 'agent'; e = { $_.DisplayName } }, @{ n = 'platform'; e = { $_.Platform } }, @{ n = 'why'; e = { $_.Reason } },
         @{ n = 'sponsors'; e = { $_.Sponsors } }, @{ n = 'identityOwners'; e = { $_.IdentityOwners } },
-        @{ n = 'status'; e = { $_.State } }, @{ n = 'proposed'; e = { $_.Proposed } }, @{ n = 'basis'; e = { $_.Source } } |
+        @{ n = 'status'; e = { $_.State } }, @{ n = 'proposed'; e = { $_.Proposed } }, @{ n = 'basis'; e = { $_.Source } } | ConvertTo-ConsoleSafe |
         Format-Table -AutoSize -Wrap | Out-Host
 }
 
@@ -1503,15 +1584,20 @@ function New-AiTool {
 }
 
 # The tools the discovery recognises. Defender names an agent (NamePattern); telemetry names its process and install.
-# The first match wins, so a more specific entry (a path) goes before the general one.
+# The first match wins, so a more specific entry (a path, a longer name) goes before the general one. A tool whose program has a
+# common name, such as goose, warp or amp, is recognised only by the name Defender gives it.
 $script:EndpointAiCatalog = @(
+    New-AiTool 'codex-desktop' 'Codex Desktop' 'OpenAI' 'Coding agent' 'codex desktop'
+    New-AiTool 'copilot-app' 'GitHub Copilot App' 'GitHub' 'Coding agent' 'github copilot app'
+    New-AiTool 'chatgpt-classic' 'ChatGPT Classic' 'OpenAI' 'Desktop assistant' 'chatgpt classic'
+    New-AiTool 'gemini-code-assist' 'Gemini Code Assist' 'Google' 'Coding agent' 'gemini code assist'
     New-AiTool 'claude-desktop' 'Claude Desktop' 'Anthropic' 'Desktop assistant' 'claude desktop' @('claude.exe', 'claude') 'WindowsApps.Claude_|AnthropicClaude|Claude\.app' @('claude')
     New-AiTool 'claude-code' 'Claude Code' 'Anthropic' 'Coding agent' 'claude code' @('claude.exe', 'claude')
     New-AiTool 'copilot-cli' 'GitHub Copilot CLI' 'GitHub' 'Coding agent' 'copilot cli' @('copilot.exe', 'copilot')
     New-AiTool 'codex-cli' 'Codex CLI' 'OpenAI' 'Coding agent' 'codex' @('codex.exe', 'codex')
     New-AiTool 'gemini-cli' 'Gemini CLI' 'Google' 'Coding agent' 'gemini' @('gemini.exe', 'gemini')
     New-AiTool 'cursor' 'Cursor' 'Anysphere' 'Agentic IDE' 'cursor' @('cursor.exe', 'cursor') '' @('cursor')
-    New-AiTool 'windsurf' 'Windsurf' 'Codeium' 'Agentic IDE' 'windsurf' @('windsurf.exe', 'windsurf') '' @('windsurf')
+    New-AiTool 'windsurf' 'Windsurf' 'Cognition' 'Agentic IDE' 'windsurf' @('windsurf.exe', 'windsurf') '' @('windsurf')
     New-AiTool 'chatgpt-desktop' 'ChatGPT Desktop' 'OpenAI' 'Desktop assistant' 'chatgpt' @('chatgpt.exe', 'chatgpt') '' @('chatgpt')
     New-AiTool 'm365-copilot' 'Microsoft 365 Copilot' 'Microsoft' 'Desktop assistant' 'microsoft 365 copilot|m365 ?copilot' @('m365copilot.exe')
     New-AiTool 'openclaw' 'OpenClaw' 'OpenClaw' 'Local agent' 'openclaw' @('openclaw.exe', 'openclaw') '' @('openclaw')
@@ -1521,6 +1607,39 @@ $script:EndpointAiCatalog = @(
     New-AiTool 'gpt4all' 'GPT4All' 'Nomic' 'Local model runtime' 'gpt4all' @('gpt4all.exe') '' @('gpt4all')
     New-AiTool 'msty' 'Msty' 'Msty' 'Local model runtime' '^msty' @('msty.exe') '' @('msty')
     New-AiTool 'anythingllm' 'AnythingLLM' 'Mintplex Labs' 'Local model runtime' 'anythingllm' @('anythingllm.exe') '' @('anythingllm')
+    New-AiTool 'antigravity' 'Antigravity' 'Google' 'Agentic IDE' 'antigravity' @('antigravity.exe') '' @('antigravity')
+    New-AiTool 'kiro' 'Kiro' 'Amazon' 'Agentic IDE' '^kiro\b' @('kiro.exe', 'kiro-cli.exe') '' @('kiro')
+    New-AiTool 'trae' 'Trae IDE' 'ByteDance' 'Agentic IDE' '^trae\b' @('trae.exe') '' @('trae')
+    New-AiTool 'opencode' 'OpenCode' 'Anomaly' 'Coding agent' '^opencode\b' @('opencode.exe', 'opencode') '' @('opencode')
+    New-AiTool 'perplexity' 'Perplexity Desktop' 'Perplexity' 'Desktop assistant' '^perplexity\b' @('perplexity.exe') '' @('perplexity')
+    New-AiTool 'amp' 'Amp CLI' 'Amp' 'Coding agent' '^amp\b'
+    New-AiTool 'cline' 'Cline' 'Cline' 'Coding agent' '^cline\b'
+    New-AiTool 'coco' 'CoCo' 'Snowflake' 'Coding agent' '^coco\b'
+    New-AiTool 'deepseek' 'DeepSeek Harness' 'DeepSeek' 'Coding agent' '^deepseek\b'
+    New-AiTool 'devin' 'Devin' 'Cognition' 'Coding agent' '^devin\b'
+    New-AiTool 'droid' 'Droid' 'Factory' 'Coding agent' '^droid\b|^factory app'
+    New-AiTool 'goose' 'Goose' 'Agentic AI Foundation' 'Coding agent' '^goose\b'
+    New-AiTool 'grok' 'Grok' 'SpaceXAI' 'Coding agent' '^grok\b'
+    New-AiTool 'junie' 'Junie CLI' 'JetBrains' 'Coding agent' '^junie\b'
+    New-AiTool 'kilo' 'Kilo' 'Kilo Code' 'Coding agent' '^kilo\b'
+    New-AiTool 'kimi' 'Kimi' 'Moonshot AI' 'Coding agent' '^kimi\b'
+    New-AiTool 'oh-my-pi' 'Oh My Pi' 'Stencil' 'Coding agent' '^oh my pi\b'
+    New-AiTool 'pi-coder' 'Pi Coder' 'Earendil Works' 'Coding agent' '^pi coder\b'
+    New-AiTool 'qwen' 'Qwen' 'Alibaba Cloud' 'Coding agent' '^qwen\b'
+    New-AiTool 'replit' 'Replit Agent' 'Replit' 'Coding agent' '^replit\b'
+    New-AiTool 'roo-code' 'Roo Code' 'Roo Code' 'Coding agent' '^roo\b'
+    New-AiTool 'warp' 'Warp' 'Warp' 'Coding agent' '^warp\b'
+    New-AiTool 'zcode' 'ZCode' 'Z.ai' 'Coding agent' '^zcode\b'
+    New-AiTool 'poe' 'Poe Desktop' 'Quora' 'Desktop assistant' '^poe\b'
+    New-AiTool 'buzz' 'Buzz' 'Block' 'Local agent' '^buzz\b'
+    New-AiTool 'clawpilot' 'Clawpilot' 'Microsoft' 'Local agent' '^clawpilot\b'
+    New-AiTool 'scout' 'Microsoft Scout' 'Microsoft' 'Local agent' '^microsoft scout\b'
+    New-AiTool 'hermes' 'Hermes Agent' 'Nous Research' 'Local agent' '^hermes\b'
+    New-AiTool 'nanobot' 'Nanobot' 'Claw' 'Local agent' '^nanobot\b'
+    New-AiTool 'zeroclaw' 'ZeroClaw' 'Claw' 'Local agent' '^zeroclaw\b'
+    New-AiTool 'qclaw' 'QClaw' 'Tencent' 'Local agent' '^qclaw\b'
+    New-AiTool 'foundry-local' 'Foundry Local' 'Microsoft' 'Local model runtime' '^foundry local\b'
+    New-AiTool 'ai-toolkit' 'AI Foundry for VS Code' 'Microsoft' 'Coding agent' '^ai foundry\b|windows ai studio'
     New-AiTool 'mcp-server' 'MCP server (local)' '' 'MCP server' 'mcp'
     New-AiTool 'mcp-config' 'MCP configuration file' '' 'MCP server' '^$'
     New-AiTool 'model-files' 'Local model files' '' 'Local model runtime' '^$'
@@ -1572,6 +1691,13 @@ function Protect-CommandLine {
     $t
 }
 
+# An address for people to read: no user name or password in it, and no query values, which can carry keys.
+function Protect-Url {
+    param([string]$Url)
+    if (-not $Url) { return '' }
+    ($Url -replace '(?i)^([a-z][a-z0-9+.-]*://)[^/?#@\s]*@', '$1') -replace '(?<=[?&][^=&#\s]*=)[^&#\s]*', '***'
+}
+
 # A list given to `pwsh -File` (a scheduled task, for example) arrives as one string with commas in it, so split it here.
 function ConvertTo-NameList {
     param([string[]]$Values)
@@ -1588,15 +1714,29 @@ function Get-EndpointAiQueries {
     $mcp = ConvertTo-KqlList $script:EndpointAiMcpHints
     $ports = $script:EndpointAiPorts -join ', '
     [ordered]@{
+        # Servers holds each MCP server of the period once, as its last record had it: a later record can leave it out.
         Agents = @"
-AgentsInfo
+let records = AgentsInfo
+| where Timestamp > ago(${Days}d)
 | where Platform == "LocalAgents"
+| extend m = todynamic(RawAgentInfo).localAgentMetadata;
+let servers = records
+| project Timestamp, AgentId, Source = pack_array(McpServers, m.localMcps)
+| mv-expand Source
+| mv-expand Entry = Source
+| extend Entry = todynamic(tostring(Entry))
+| extend Server = tostring(Entry.name), Address = coalesce(tostring(Entry.endpoint), tostring(Entry.url))
+| where isnotempty(Server)
+| summarize FirstSeen = min(Timestamp), arg_max(Timestamp, Entry) by AgentId, Server, Address
+| summarize Servers = make_list(bag_pack("name", Server, "address", Address, "type", coalesce(tostring(Entry.type), tostring(Entry.transportType)),
+            "command", tostring(Entry.commandName), "args", Entry.commandArgs, "config", tostring(Entry.mcpConfigFilePath), "firstSeen", FirstSeen, "lastSeen", Timestamp), 200) by AgentId;
+records
 | summarize arg_max(Timestamp, *), FirstSeen = min(Timestamp) by AgentId
-| extend m = todynamic(RawAgentInfo).localAgentMetadata
+| join kind=leftouter servers on AgentId
 | project AgentId, Name, Version, LifecycleStatus, LastSeen = Timestamp, FirstSeen,
           Vendor = tostring(m.vendor), Process = tostring(m.relatedProcess), Trusted = tostring(m.trustedProcess),
           AutoApprove = tostring(m.autoApprove), Device = tostring(m.deviceName), DeviceId = tostring(m.machineId),
-          Account = tostring(m.accountName), Upn = tostring(m.upn), McpServers, DeclaredTools, LocalMcps = m.localMcps
+          Account = tostring(m.accountName), Upn = tostring(m.upn), Servers
 "@
         Processes = @"
 let events = materialize(DeviceProcessEvents
@@ -1639,6 +1779,7 @@ let listening = events
 union (outbound | extend Set = "Outbound"), (listening | extend Set = "Listening")
 | sort by Hits desc
 "@
+        Skills = (Get-LocalSkillQuery -Days $Days)
         Files = @"
 DeviceFileEvents
 | where Timestamp > ago(${Days}d)
@@ -1747,7 +1888,7 @@ function New-EndpointAiRows {
                 Processes = New-Object 'System.Collections.Generic.List[object]'; Hosts = New-Object 'System.Collections.Generic.List[object]'
                 Listeners = New-Object 'System.Collections.Generic.List[object]'; Files = New-Object 'System.Collections.Generic.List[object]'
                 Software = New-Object 'System.Collections.Generic.List[object]'; Alerts = New-Object 'System.Collections.Generic.List[object]'
-                RemoteMcps = New-Object 'System.Collections.Generic.List[object]'; LocalMcps = New-Object 'System.Collections.Generic.List[object]'
+                RemoteMcps = New-Object 'System.Collections.Generic.List[object]'; LocalMcps = New-Object 'System.Collections.Generic.List[object]'; Skills = @()
                 Flag = ''; ExposureLevel = ''; AssetValue = ''; Device = $null; ActiveAt = (New-Object 'System.Collections.Generic.List[datetime]')
             }
             $rows[$key] = [pscustomobject]@{
@@ -1779,11 +1920,6 @@ function New-EndpointAiRows {
         if ($a.Vendor -and -not $row.Vendor) { $row.Vendor = [string]$a.Vendor }
         $row.Trusted = [string]$a.Trusted; $row.AutoApprove = [string]$a.AutoApprove
         & $account $row @($a.Account)
-        foreach ($m in @($a.McpServers | Where-Object { $_ })) { $row.Evidence.RemoteMcps.Add([pscustomobject]@{ Name = [string]$m.name; Type = [string]$m.type; Endpoint = [string]$m.endpoint }) }
-        foreach ($m in @($a.LocalMcps | Where-Object { $_ })) {
-            $cmd = [string]$m.commandName
-            $row.Evidence.LocalMcps.Add([pscustomobject]@{ Name = [string]$m.name; Command = $cmd; Unpinned = [bool]($cmd -match '(?i)(^|[\\/ ])(npx|bunx|uvx|pipx)(\.cmd|\.exe)?($|\s)') })
-        }
     }
     # What ran
     foreach ($p in @($Data.Processes)) {
@@ -1874,6 +2010,23 @@ function New-EndpointAiRows {
         & $touch $row $null $f.LastSeen
         $row.Evidence.Files.Add([pscustomobject]@{ Kind = [string]$f.Kind; Files = [int]$f.Files; Example = [string]$f.Example; LastSeen = ConvertTo-EndpointTime $f.LastSeen })
     }
+    # The MCP servers of each agent. An agent Defender reports as removed gets no row for that, but its servers show on a row that
+    # other records gave the same tool.
+    $present = Get-PresentAgentSet $Data.Agents
+    foreach ($a in @($Data.Agents | Where-Object { $_ })) {
+        $dev = ([string]$a.Device).ToLowerInvariant()
+        $id = if ($a.DeviceId) { [string]$a.DeviceId } elseif ($idByName[$dev]) { $idByName[$dev] } else { $dev }
+        $row = $rows['{0}|{1}' -f (Get-LocalAgentKey $a), $id]
+        if (-not $row) { continue }
+        foreach ($m in @(Get-LocalAgentServers $a -Present $present)) {
+            $note = if ($m.State -ne 'On a device') { 'Last seen {0}; {1}.' -f (Format-When $m.LastSeen), $(if ($m.State -eq 'Agent removed') { 'Defender reports the agent as removed' } else { 'not in the latest record' }) } else { '' }
+            if ($m.Address) {
+                if (-not @($row.Evidence.RemoteMcps | Where-Object { $_.Name -eq $m.Name -and $_.Endpoint -eq $m.Address }).Count) { $row.Evidence.RemoteMcps.Add([pscustomobject]@{ Name = $m.Name; Type = $m.Type; Endpoint = $m.Address; Note = $note }) }
+            } elseif (-not @($row.Evidence.LocalMcps | Where-Object { $_.Name -eq $m.Name }).Count) {
+                $row.Evidence.LocalMcps.Add([pscustomobject]@{ Name = $m.Name; Command = $m.Command; Unpinned = $m.Unpinned; Note = $note })
+            }
+        }
+    }
     # Device context and alerts (alerts name the device, not a process)
     $approved = @($Sanctioned | Where-Object { $_ })
     $alertsByDevice = @{}
@@ -1883,7 +2036,9 @@ function New-EndpointAiRows {
         $alertsByDevice[$k][[string]$a.AlertId] = [pscustomobject]@{ Time = ConvertTo-EndpointTime $a.Timestamp; Title = [string]$a.Title; Severity = [string]$a.Severity; Source = [string]$a.DetectionSource
                                                                     AiRelated = [bool]([string]$a.Title -match $script:EndpointAiAlertPattern) }
     }
+    $skills = @(ConvertTo-LocalSkillRows -Files $Data.Skills -Agents $Data.Agents)
     foreach ($row in @($rows.Values)) {
+        $row.Evidence.Skills = @($skills | Where-Object { $_.ToolKeys -contains $row.ToolKey -and $(if ($_.DeviceId -and $row.DeviceId) { $_.DeviceId -eq $row.DeviceId } else { $_.Device -eq $row.Device }) })
         $info = $deviceInfo[[string]$row.DeviceId]
         if ($info) {
             $row.Evidence.Device = $info; $row.Evidence.ExposureLevel = [string]$info.ExposureLevel; $row.Evidence.AssetValue = [string]$info.AssetValue
@@ -1930,7 +2085,7 @@ function Get-EndpointAiData {
     $q = Get-EndpointAiQueries -Days $Days
     $data = @{}
     $steps = [ordered]@{ Agents = 'Defender local agent discovery'; Processes = 'process activity and MCP servers'; Network = 'network connections and listening ports'
-                         Files = 'model and MCP files'; Software = 'installed software'; Vulnerabilities = 'vulnerabilities'; Coverage = 'device coverage' }
+                         Files = 'model and MCP files'; Skills = 'skills and plugins'; Software = 'installed software'; Vulnerabilities = 'vulnerabilities'; Coverage = 'device coverage' }
     $sets = @{ Processes = @('Processes', 'Mcp'); Network = @('Outbound', 'Listening') }
     $i = 0
     foreach ($name in $steps.Keys) {
@@ -1961,7 +2116,7 @@ function Show-EndpointAiTable {
     param([object[]]$Rows)
     $Rows | Select-Object @{ n = 'tool'; e = { $_.Tool } }, @{ n = 'category'; e = { $_.Category } }, @{ n = 'device'; e = { $_.Device } }, @{ n = 'user'; e = { $_.User } },
         @{ n = 'risk'; e = { $_.Risk } }, @{ n = 'status'; e = { $_.Status } }, @{ n = 'blocked'; e = { $_.Blocked } }, @{ n = 'lastSeen'; e = { Format-When $_.LastSeen } },
-        @{ n = 'why'; e = { $_.Why } } | Format-Table -AutoSize -Wrap | Out-Host
+        @{ n = 'why'; e = { $_.Why } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
 }
 
 # The evidence behind one row as Section / Item / Info lines, for the command and the window.
@@ -1976,6 +2131,7 @@ function Get-EndpointAiDetailRows {
     if ($Row.Version) { & $add 'Overview' 'Version' $Row.Version }
     & $add 'Overview' 'Status' $Row.Status
     if ($Row.Blocked) { & $add 'Overview' 'Block' 'A Defender rule stops and quarantines its files on this device each time they appear.' }
+    else { $why = Test-LocalAgentBlockable $Row; & $add 'Overview' 'Block' $(if ($why) { "Cannot be blocked. $why" } else { 'Can be blocked: Block on this device stops and quarantines its files on this device only.' }) }
     & $add 'Overview' 'Seen by' $Row.Sources
     & $add 'Overview' 'First / last seen' ("{0}  /  {1}" -f (Format-When $Row.FirstSeen), (Format-When $Row.LastSeen))
     if ($Row.Runs) { & $add 'Overview' 'Process starts' ([string]$Row.Runs) }
@@ -1993,8 +2149,15 @@ function Get-EndpointAiDetailRows {
     foreach ($l in @($e.Listeners | Sort-Object Exposed, Port -Descending | Select-Object -First 15)) {
         & $add 'Listening' ("{0}:{1}" -f $l.Ip, $l.Port) ("{0}. {1} time{2} by {3}, last {4}" -f $(if ($l.Exposed) { 'Reachable from other machines' } else { 'This device only' }), $l.Hits, $(if ($l.Hits -ne 1) { 's' }), $l.Process, (Format-When $l.LastSeen))
     }
-    foreach ($m in $e.RemoteMcps) { & $add 'MCP servers' $m.Name ("Remote ({0}) {1}" -f $m.Type, $m.Endpoint) }
-    foreach ($m in $e.LocalMcps) { & $add 'MCP servers' $m.Name ("Local. {0}{1}" -f $m.Command, $(if ($m.Unpinned) { '  (fetches code through a package runner)' } else { '' })) }
+    foreach ($m in $e.RemoteMcps) { & $add 'MCP servers' $m.Name (("Remote ({0}) {1}. {2}" -f $m.Type, $m.Endpoint, $m.Note).TrimEnd()) }
+    foreach ($m in $e.LocalMcps) { & $add 'MCP servers' $m.Name (("Local. {0}{1}. {2}" -f $m.Command, $(if ($m.Unpinned) { '  (fetches code through a package runner)' } else { '' }), $m.Note).TrimEnd()) }
+    foreach ($k in @($e.Skills | Select-Object -First 30)) {
+        & $add 'Skills and plugins' $k.Name ("{0} ({1}{2}). Last seen {3}{4}. For example {5}" -f $k.Kind, $k.Folder, $(if ($k.Plugin) { ", part of plugin $($k.Plugin)" } else { '' }), (Format-When $k.LastSeen), $(if ($k.WrittenBy) { ", written by $($k.WrittenBy)" } else { '' }), $k.Example)
+    }
+    if (@($e.Skills).Count -gt 30) { & $add 'Skills and plugins' 'More' ('{0} more are listed on the Plugins and skills page.' -f (@($e.Skills).Count - 30)) }
+    if (-not @($e.Skills).Count -and @($script:SkillFolders.Values | Where-Object { $_.Tools -contains $Row.ToolKey }).Count) {
+        & $add 'Skills and plugins' 'None seen' 'Defender records the script files written to a skill or plugin folder, not a SKILL.md, so a skill made of text only does not show.'
+    }
     foreach ($f in $e.Files) { & $add 'Files' $f.Kind ("{0} file(s), last {1}. For example {2}" -f $f.Files, (Format-When $f.LastSeen), $f.Example) }
     foreach ($s in $e.Software) {
         & $add 'Software' ("{0} {1}" -f $s.Name, $s.Version) $(if ($s.Cves) { "{0} vulnerabilit{1}: {2} critical, {3} high. For example {4}" -f $s.Cves, $(if ($s.Cves -eq 1) { 'y' } else { 'ies' }), $s.Critical, $s.High, $s.Example } else { 'No known vulnerabilities' })
@@ -2007,6 +2170,462 @@ function Get-EndpointAiDetailRows {
         & $add 'Device' $Row.Device ("{0}, {1}, {2}. Exposure {3}, asset value {4}." -f $d.OSPlatform, $d.DeviceType, $d.OnboardingStatus, $d.ExposureLevel, $d.AssetValue)
     }
     $out.ToArray()
+}
+
+# ---------------------------------------------------------------------------------------------
+# Plugins, skills and MCP servers. The default catalog list holds agents only, so these are read by element type. The service
+# blocks a package only when it holds a Copilot agent: it answers 422 "only supported for Copilot agents" for any other, one with
+# just a bot included. Those are blocked in the Microsoft 365 admin center; no public API does it.
+# Those of local agents come from Defender: skills and plugins from the folders their files were written to, MCP servers from its
+# records of each agent. It records the script files of a skill, not its SKILL.md, and not whether the tool used the skill.
+# ---------------------------------------------------------------------------------------------
+$script:CopilotAgentElements = @('DeclarativeCopilots', 'CustomEngineCopilots')
+$script:AdminCenterPage = 'https://admin.microsoft.com/'
+# Each folder local AI tools keep skills and plugins in: how it is named here, and the Shadow AI tools it is shown for.
+$script:SkillFolders = @{
+    'claude'   = @{ Label = 'Claude folder'; Tools = @('claude-code', 'claude-desktop', 'copilot-cli', 'cursor') }
+    'copilot'  = @{ Label = 'GitHub Copilot CLI folder'; Tools = @('copilot-cli') }
+    'github'   = @{ Label = 'GitHub Copilot project folder'; Tools = @('copilot-cli') }
+    'codex'    = @{ Label = 'Codex CLI folder'; Tools = @('codex-cli') }
+    'gemini'   = @{ Label = 'Gemini folder'; Tools = @('gemini-cli', 'defender:antigravity cli') }
+    'cursor'   = @{ Label = 'Cursor folder'; Tools = @('cursor') }
+    'windsurf' = @{ Label = 'Windsurf folder'; Tools = @('windsurf') }
+    'openclaw' = @{ Label = 'OpenClaw folder'; Tools = @('openclaw') }
+    'agents'   = @{ Label = 'Folder shared by several tools'; Tools = @('codex-cli', 'copilot-cli', 'gemini-cli', 'cursor') }
+}
+
+function Get-CatalogToolKind {
+    param([string[]]$Elements)
+    if ($Elements -contains 'AgentSkills') { if ($Elements -contains 'AgentConnectors' -or $Elements -contains 'ToolPlugins') { 'Plugin' } else { 'Skill' } }
+    elseif ($Elements -contains 'AgentConnectors' -or $Elements -contains 'MCPServers') { 'MCP server' }
+    else { 'Other' }
+}
+
+# One row of the list. CanBlock is empty when the row can be blocked here, otherwise the reason it cannot.
+function New-ToolRow {
+    param([string]$Name, [string]$Kind)
+    [pscustomobject]@{
+        Name = $Name; Kind = $Kind; Publisher = ''; From = ''; Where = ''; HoldsAgent = ''; AvailableTo = ''; Status = ''; BlockFrom = ''; CanBlock = ''; Id = ''; Version = ''; Description = ''; DeployedTo = ''
+        Local = $false; Device = ''; DeviceId = ''; Folder = ''; Plugin = ''; Files = 0; WrittenBy = ''; Example = ''; FirstSeen = $null; LastSeen = $null; SeenBy = ''; ToolKeys = @(); Contents = $null
+        Address = ''; Command = ''; Config = ''; Registry = ''; RegistryInfo = ''
+    }
+}
+
+function ConvertTo-CatalogToolRow {
+    param([object]$Package)
+    $elements = @($Package.elementTypes | ForEach-Object { [string]$_ })
+    $row = New-ToolRow -Name ([string]$Package.displayName) -Kind (Get-CatalogToolKind $elements)
+    $row.Id = [string]$Package.id; $row.Publisher = [string]$Package.publisher; $row.From = Get-TypeLabel ([string]$Package.type); $row.Where = 'Catalog'
+    $row.Version = [string]$Package.version; $row.Description = [string]$Package.shortDescription
+    $row.AvailableTo = Get-AccessLabel $Package.availableTo; $row.DeployedTo = Get-AccessLabel $Package.deployedTo
+    $row.Status = if ($Package.isBlocked) { 'Blocked' } else { 'Available' }
+    if (@($elements | Where-Object { $script:CopilotAgentElements -contains $_ }).Count) { $row.HoldsAgent = 'Yes'; $row.BlockFrom = 'Here' }
+    elseif ($row.Kind -eq 'MCP server') {
+        $row.BlockFrom = 'Admin center, or per agent on Tools'
+        $row.CanBlock = 'The API blocks only packages that hold a Copilot agent. Block this server for everyone under Agents > Tools in the Microsoft 365 admin center, or for chosen agents on the Tools page.'
+    } else {
+        $row.BlockFrom = 'Admin center'
+        $row.CanBlock = 'The API blocks only packages that hold a Copilot agent. Block this one under Agents > Tools in the Microsoft 365 admin center.'
+    }
+    $row
+}
+
+# Every plugin, skill and MCP server package of the catalog, once each.
+function Get-CatalogTools {
+    param([scriptblock]$OnStatus)
+    $byId = [ordered]@{}
+    foreach ($step in @(@('AgentSkills', 'plugins and skills'), @('AgentConnectors', 'MCP servers'))) {
+        if ($OnStatus) { & $OnStatus "Reading the $($step[1]) of the catalog..." }
+        foreach ($p in @(Get-GraphAll -Uri ("{0}?`$filter=elementTypes/any(e:e eq '{1}')" -f $Base, $step[0]))) {
+            if (-not $byId.Contains([string]$p.id)) { $byId[[string]$p.id] = ConvertTo-CatalogToolRow (ConvertTo-CatalogPackage ([pscustomobject]$p)) }
+        }
+    }
+    @($byId.Values | Sort-Object @{ e = { @('Plugin', 'Skill', 'MCP server', 'Other').IndexOf($_.Kind) } }, Name)
+}
+
+# What a package holds: its skills and the MCP servers it connects to, with the descriptions their publisher gave them and, for a
+# server, the names of its tools where the package lists them.
+function Get-CatalogToolContents {
+    param([object]$Detail)
+    foreach ($e in @($Detail.elementDetails)) {
+        if ([string]$e.elementType -notin 'AgentSkills', 'AgentConnectors') { continue }
+        foreach ($item in @($e.elements | Where-Object { $_ })) {
+            try { $def = [string]$item.definition | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+            if (-not $def) { continue }
+            if ($e.elementType -eq 'AgentSkills') {
+                $name = if ($def.frontmatter.name) { [string]$def.frontmatter.name } else { (([string]$def.folder) -split '[\\/]')[-1] }
+                [pscustomobject]@{ Section = 'Skills'; Item = $name; Info = [string]$def.frontmatter.description }
+            } else {
+                $url = Protect-Url ([string]$def.toolSource.remoteMcpServer.mcpServerUrl)
+                $tools = @($def.toolSource.remoteMcpServer.mcpToolDescription.tools | Where-Object { $_.name } | ForEach-Object { [pscustomobject]@{ Name = [string]$_.name; Description = [string]$_.description } })
+                $listed = if ($tools.Count) { 'Tools: ' + (@($tools | ForEach-Object { $_.Name }) -join ', ') } else { '' }
+                [pscustomobject]@{ Section = 'MCP servers'; Item = [string]$def.displayName; Info = (@($url, $(if ($listed) { ([string]$def.description).TrimEnd('.') } else { [string]$def.description }), $listed) | Where-Object { $_ }) -join '. '; Address = $url; Tools = $tools }
+            }
+        }
+    }
+}
+
+# The kinds of tool a catalog package carries, from its element types alone, so a whole list costs no further reads.
+function Get-PackageHolds {
+    param([object]$Package)
+    $e = @($Package.elementTypes | ForEach-Object { [string]$_ })
+    @($(if ($e -contains 'AgentSkills') { 'Skills' }); $(if ($e -contains 'AgentConnectors' -or $e -contains 'MCPServers') { 'MCP servers' }) | Where-Object { $_ })
+}
+
+# The tools each agent called in the last 30 days, of any kind, as its runtime, the Agent 365 gateway or an MCP server reports them.
+# They show what an agent does when it declares nothing, but only for agents that send this telemetry. The table is slow to read,
+# whatever the period or the number of agents, so one run covers them all and only a command or a button that needs it starts it.
+$script:ToolsSeenKql = @'
+CloudAppEvents
+| where Timestamp > ago(30d) and ActionType in ("ExecuteToolBySDK", "ExecuteToolByGateway", "ExecuteToolByMCPServer")
+| extend d = todynamic(RawEventData)
+| extend Tool = tostring(d.ToolName), ToolType = tostring(d.ToolType)
+| where isnotempty(Tool) and not(ToolType has "Initialize" or ToolType has "ListTools")
+| summarize Calls = count(), Last = max(Timestamp), Server = take_any(tostring(d.ToolServerName))
+    by AgentId = tolower(tostring(d.AgentId)), PlatformAgentId = tolower(tostring(d.PlatformAgentId)), Tool
+| top 20000 by Calls
+'@
+
+# Agent id in telemetry -> its tool calls, read at most once in ten minutes.
+function Get-ToolsSeen {
+    Get-HuntingCached 'toolsseen' {
+        $index = @{}
+        foreach ($r in @(Invoke-HuntingQuery -Query $script:ToolsSeenKql -Hint 'Tool calls come from CloudAppEvents in Defender Advanced Hunting (ThreatHunting.Read.All).')) {
+            $call = [pscustomobject]@{ Tool = [string]$r.Tool; Server = [string]$r.Server; Calls = [int]$r.Calls; Last = (ConvertTo-EndpointTime $r.Last) }
+            foreach ($k in @($r.AgentId, $r.PlatformAgentId, (([string]$r.PlatformAgentId) -split '_')[-1] | Where-Object { $_ } | Get-Distinct)) {
+                if (-not $index.ContainsKey([string]$k)) { $index[[string]$k] = [System.Collections.Generic.List[object]]::new() }
+                $index[[string]$k].Add($call)
+            }
+        }
+        $index
+    }
+}
+
+# One agent's tool calls, one entry per tool. Its calls can sit under several of its ids, and each is counted once.
+function Select-AgentToolsSeen {
+    param([string[]]$Keys, [hashtable]$Index)
+    $calls = [System.Collections.Generic.HashSet[object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+    foreach ($k in @($Keys | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() } | Get-Distinct)) {
+        if ($Index.ContainsKey($k)) { foreach ($c in $Index[$k]) { [void]$calls.Add($c) } }
+    }
+    @(@($calls) | Group-Object Tool | ForEach-Object {
+        [pscustomobject]@{ Tool = $_.Name; Calls = [int]($_.Group | Measure-Object Calls -Sum).Sum; Last = @($_.Group | Sort-Object Last -Descending)[0].Last; Server = [string]@($_.Group | ForEach-Object { $_.Server } | Where-Object { $_ })[0] }
+    } | Sort-Object @{ e = { -$_.Calls } }, Tool)
+}
+
+# What a file in a local AI tool's folder belongs to: a skill, a plugin, or a skill inside a plugin. Nothing for any other file, or
+# for the copy of a marketplace a tool downloads to list what could be installed. -AnyFolder also reads a path outside those folders.
+function Resolve-LocalSkillPath {
+    param([string]$Path, [switch]$AnyFolder)
+    $parts = @($Path -split '[\\/]' | Where-Object { $_ })
+    $starts = @(for ($i = 0; $i -lt $parts.Count; $i++) { if ($parts[$i].StartsWith('.') -and $script:SkillFolders.ContainsKey($parts[$i].Substring(1).ToLowerInvariant())) { $i } })
+    if ($AnyFolder -and -not $starts.Count) { $starts = @(-1) }
+    $found = $null
+    foreach ($at in $starts) {
+        $folder = if ($at -ge 0) { $parts[$at].Substring(1).ToLowerInvariant() } else { '' }
+        $last = $parts.Count - 1   # the file itself, so a skill or plugin is a folder before it
+        $skillAt = -1; $pluginAt = -1
+        for ($i = $at + 1; $i -lt $last; $i++) {
+            if ($skillAt -lt 0 -and $parts[$i] -eq 'skills') { $skillAt = $i }
+            if ($pluginAt -lt 0 -and ($parts[$i] -in 'plugins', 'installed-plugins' -or ($folder -eq 'gemini' -and $parts[$i] -eq 'extensions'))) { $pluginAt = $i }
+        }
+        $plugin = ''; $skill = ''
+        if ($pluginAt -ge 0 -and ($skillAt -lt 0 -or $pluginAt -lt $skillAt)) {
+            if ($parts[$pluginAt + 1] -eq 'marketplaces') { return }
+            $nameAt = $pluginAt + $(if ($parts[$pluginAt] -eq 'installed-plugins') { 2 } elseif ($parts[$pluginAt + 1] -eq 'cache') { 3 } else { 1 })
+            if ($nameAt -lt $last) { $plugin = $parts[$nameAt] }
+            if ($skillAt -ge 0 -and $skillAt -le $nameAt) { $skillAt = -1 }
+        }
+        if ($skillAt -ge 0) {
+            $nameAt = $skillAt + 1
+            if ($nameAt -lt $last -and $parts[$nameAt].StartsWith('.')) { $nameAt++ }
+            if ($nameAt -lt $last) { $skill = $parts[$nameAt] }
+        }
+        if ($plugin -or $skill) { $found = [pscustomobject]@{ Folder = $folder; Plugin = $plugin; Skill = $skill } }
+        if ($plugin) { break }
+    }
+    $found
+}
+
+function Get-LocalSkillQuery {
+    param([int]$Days = 30)
+    $folders = (@($script:SkillFolders.Keys | Sort-Object) -join '|')
+    @"
+DeviceFileEvents
+| where Timestamp > ago(${Days}d)
+| where ActionType in ("FileCreated", "FileModified", "FileRenamed")
+| where FolderPath matches regex @"(?i)[\\/]\.($folders)[\\/](.*[\\/])?(skills|plugins|installed-plugins|extensions)[\\/][^\\/]+[\\/]"
+| extend Path = iff(FolderPath endswith FileName, FolderPath, strcat(FolderPath, "\\", FileName))
+| extend Folder = extract(@"(?i)^(.*?[\\/]\.(?:$folders)[\\/](?:.*?[\\/])?(?:skills|plugins|installed-plugins|extensions)(?:[\\/][^\\/]+){1,6})[\\/][^\\/]+$", 1, Path)
+| summarize Files = dcount(Path), FirstSeen = min(Timestamp), LastSeen = max(Timestamp), WrittenBy = make_set(InitiatingProcessFileName, 4), Example = take_any(Path) by DeviceId, DeviceName, Folder
+| top 1000 by LastSeen
+"@
+}
+
+# The key of the Shadow AI tool that a Defender record of a local agent belongs to.
+function Get-LocalAgentKey {
+    param([object]$Agent)
+    $tool = Resolve-EndpointAiTool -DefenderName $Agent.Name -Process $Agent.Process
+    if ($tool) { $tool.Key } else { 'defender:' + ([string]$Agent.Name).ToLowerInvariant() }
+}
+
+# The agents that are on a device now. A reinstalled agent can get a new id, which leaves its old record marked as deleted.
+function Get-PresentAgentSet {
+    param([object[]]$Agents)
+    $set = @{}
+    foreach ($a in @($Agents | Where-Object { $_ -and $_.LifecycleStatus -notin 'Deleted', 'Uninstalled' })) { $set[('{0}|{1}' -f $a.Device, $a.Name).ToLowerInvariant()] = $true }
+    $set
+}
+
+# The MCP servers in Defender's records of one local agent over the period. A record lists only what was set up at that moment, so
+# State tells a server of the latest record from one seen earlier, and from one of an agent that Defender reports as removed.
+function Get-LocalAgentServers {
+    param([object]$Agent, [hashtable]$Present = @{})
+    $gone = $Agent.LifecycleStatus -in 'Deleted', 'Uninstalled'
+    $back = $gone -and $Present.ContainsKey(('{0}|{1}' -f $Agent.Device, $Agent.Name).ToLowerInvariant())
+    $latest = ConvertTo-EndpointTime $Agent.LastSeen
+    foreach ($s in @(ConvertTo-ObjectList $Agent.Servers | Where-Object { $_ -and $_.name })) {
+        $last = ConvertTo-EndpointTime $s.lastSeen
+        $command = (@([string]$s.command) + @($s.args | Where-Object { $_ } | ForEach-Object { [string]$_ }) | Where-Object { $_ }) -join ' '
+        [pscustomobject]@{
+            Name = [string]$s.name; Type = [string]$s.type; Address = Protect-Url ([string]$s.address); Command = Protect-CommandLine $command; Config = [string]$s.config
+            Unpinned = [bool]($command -match '(?i)(^|[\\/ ])(npx|bunx|uvx|pipx)(\.cmd|\.exe)?($|\s)'); FirstSeen = $s.firstSeen; LastSeen = $s.lastSeen
+            State = if ($gone -and -not $back) { 'Agent removed' } elseif ($back -or ($last -and $latest -and $last -lt $latest.AddMinutes(-1))) { 'Seen earlier' } else { 'On a device' }
+        }
+    }
+}
+
+# Widen the period a row was seen in, and note what saw it.
+function Update-LocalToolSeen {
+    param([object]$Row, $First, $Last, [string]$SeenBy)
+    $f = ConvertTo-EndpointTime $First; $l = ConvertTo-EndpointTime $Last
+    if ($f -and (-not $Row.FirstSeen -or $f -lt $Row.FirstSeen)) { $Row.FirstSeen = $f }
+    if ($l -and (-not $Row.LastSeen -or $l -gt $Row.LastSeen)) { $Row.LastSeen = $l }
+    $Row.SeenBy = (@(@($Row.SeenBy -split ', ') + $SeenBy) | Where-Object { $_ } | Get-Distinct) -join ', '
+}
+
+# Of two states, the one that says more about today.
+function Select-LocalToolState {
+    param([string]$One, [string]$Two)
+    foreach ($s in 'On a device', 'Seen earlier', 'Agent removed') { if ($s -in $One, $Two) { return $s } }
+}
+
+# One row per skill or plugin, folder and device, from the files written and from the plugins Defender names as the source of a
+# local MCP server.
+function ConvertTo-LocalSkillRows {
+    param([object[]]$Files, [object[]]$Agents)
+    $rows = [ordered]@{}
+    $get = {
+        param([string]$Kind, [string]$Name, [string]$Plugin, [string]$Label, [object]$Keys, [string]$DeviceId, [string]$Device, [string]$State)
+        $key = (@($(if ($DeviceId) { $DeviceId } else { $Device }), $Label, $Kind, $Plugin, $Name) -join '|').ToLowerInvariant()
+        if (-not $rows.Contains($key)) {
+            $row = New-ToolRow -Name $Name -Kind $Kind
+            $row.Local = $true; $row.From = $Label; $row.Folder = $Label; $row.Where = $Device; $row.Device = $Device; $row.DeviceId = $DeviceId; $row.Plugin = $Plugin; $row.ToolKeys = @($Keys)
+            $row.BlockFrom = 'Shadow AI (the whole tool)'
+            $row.CanBlock = 'A local skill or plugin cannot be blocked on its own. Block the tool that reads it on the Shadow AI page.'
+            $rows[$key] = $row
+        }
+        $rows[$key].Status = Select-LocalToolState $rows[$key].Status $State
+        $rows[$key]
+    }
+    foreach ($f in @($Files | Where-Object { $_ })) {
+        $hit = Resolve-LocalSkillPath ([string]$f.Example)
+        if (-not $hit) { continue }
+        $info = $script:SkillFolders[$hit.Folder]
+        foreach ($entry in @(@('Plugin', $hit.Plugin, ''), @('Skill', $hit.Skill, $hit.Plugin))) {
+            if (-not $entry[1]) { continue }
+            $row = & $get $entry[0] $entry[1] $entry[2] $info.Label $info.Tools ([string]$f.DeviceId) ([string]$f.DeviceName) 'On a device'
+            Update-LocalToolSeen $row $f.FirstSeen $f.LastSeen 'File telemetry'
+            $row.Files += [int]$f.Files
+            $row.WrittenBy = (@(@($row.WrittenBy -split ', ') + @($f.WrittenBy)) | Where-Object { $_ } | Get-Distinct) -join ', '
+            if (-not $row.Example) { $row.Example = [string]$f.Example }
+        }
+    }
+    $present = Get-PresentAgentSet $Agents
+    foreach ($a in @($Agents | Where-Object { $_ })) {
+        foreach ($s in @(Get-LocalAgentServers $a -Present $present | Where-Object { $_.Config })) {
+            $hit = Resolve-LocalSkillPath $s.Config -AnyFolder
+            if (-not $hit.Plugin) { continue }
+            $row = & $get 'Plugin' $hit.Plugin '' ([string]$a.Name) @(Get-LocalAgentKey $a) ([string]$a.DeviceId) ([string]$a.Device) $s.State
+            Update-LocalToolSeen $row $s.FirstSeen $s.LastSeen 'Defender discovery'
+            if (-not $row.Example) { $row.Example = $s.Config }
+        }
+    }
+    @($rows.Values | Sort-Object Device, Kind, Name)
+}
+
+# One row per MCP server, local agent and device, from every Defender record in the period.
+function ConvertTo-LocalServerRows {
+    param([object[]]$Agents)
+    $rows = [ordered]@{}
+    $present = Get-PresentAgentSet $Agents
+    foreach ($a in @($Agents | Where-Object { $_ })) {
+        foreach ($s in @(Get-LocalAgentServers $a -Present $present)) {
+            $key = (@($(if ($a.DeviceId) { $a.DeviceId } else { $a.Device }), $a.Name, $s.Name, $s.Address) -join '|').ToLowerInvariant()
+            if (-not $rows.Contains($key)) {
+                $row = New-ToolRow -Name $s.Name -Kind 'MCP server'
+                $row.Local = $true; $row.From = [string]$a.Name; $row.Where = [string]$a.Device; $row.Device = [string]$a.Device; $row.DeviceId = [string]$a.DeviceId; $row.ToolKeys = @(Get-LocalAgentKey $a)
+                $row.Address = $s.Address; $row.Command = $s.Command; $row.Config = $s.Config
+                if ($s.Config) { $row.Plugin = [string](Resolve-LocalSkillPath $s.Config -AnyFolder).Plugin }
+                $row.BlockFrom = 'Shadow AI (the whole tool)'
+                $row.CanBlock = 'An MCP server on a device cannot be blocked on its own here. Block the tool that uses it on the Shadow AI page' + $(if ($s.Address) { ', or block its address on your network.' } else { '.' })
+                $rows[$key] = $row
+            }
+            $rows[$key].Status = Select-LocalToolState $rows[$key].Status $s.State
+            Update-LocalToolSeen $rows[$key] $s.FirstSeen $s.LastSeen 'Defender discovery'
+        }
+    }
+    @($rows.Values | Sort-Object Device, From, Name)
+}
+
+# The part of an address that says which server it is: its host and path.
+function Get-ServerAddressKey {
+    param([string]$Url)
+    [uri]$u = $null
+    if (-not [uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$u) -or -not $u.Host) { return '' }
+    ($u.Host + $(if (-not $u.IsDefaultPort) { ":$($u.Port)" }) + $u.AbsolutePath).TrimEnd('/').ToLowerInvariant()
+}
+
+# A name to compare: letters and digits, without the words nearly every server has in its name.
+function Get-ServerNameKey {
+    param([string]$Name)
+    $Name.ToLowerInvariant() -replace 'mcp|server', '' -replace '[^a-z0-9]', ''
+}
+
+# The registry packages to compare a device's server with: those named like the server (Near), then those named like its site. The
+# list call returns no addresses and each package has to be read for its own, which for all of them would take minutes.
+function Select-RegistryCandidates {
+    param([object]$Server, [object[]]$Packages, [int]$Max = 40)
+    $name = Get-ServerNameKey $Server.Name
+    $labels = @(((Get-ServerAddressKey $Server.Address) -split '[:/]')[0] -split '\.')
+    $site = if ($labels.Count -ge 2) { $labels[$(if ($labels.Count -ge 3 -and $labels[-1].Length -eq 2 -and $labels[-2].Length -le 3) { -3 } else { -2 })] -replace '[^a-z0-9]', '' } else { '' }
+    $ranked = foreach ($p in $Packages) {
+        $key = Get-ServerNameKey $p.Name
+        if (-not $key) { continue }
+        $rank = if ($key -eq $name) { 0 } elseif ($name.Length -ge 3 -and $key.Contains($name)) { 1 } elseif ($site.Length -ge 3 -and $key.Contains($site)) { 2 } else { continue }
+        [pscustomobject]@{ Rank = $rank; Near = $rank -lt 2; Package = $p }
+    }
+    @($ranked | Sort-Object Rank -Stable | Select-Object -First $Max)
+}
+
+# Say for each MCP server on a device whether the registry holds it. Only the same address counts: a name is free to choose, so a
+# server that has the name of a registered one and another address is pointed out.
+function Set-RegistryMatch {
+    param([object[]]$Servers, [object[]]$Catalog, [scriptblock]$OnStatus)
+    $packages = @($Catalog | Where-Object { $_ -and -not $_.Local -and $_.Id -and $_.Kind -in 'MCP server', 'Plugin' })
+    $remote = @($Servers | Where-Object { $_ -and (Get-ServerAddressKey $_.Address) })
+    foreach ($s in @($Servers | Where-Object { $_ -and $remote -notcontains $_ })) {
+        $s.Registry = 'No'; $s.RegistryInfo = 'No. It is started on the device, and the registry holds servers reached by an address.'
+    }
+    if (-not $remote.Count) { return }
+    if ($OnStatus) { & $OnStatus 'Comparing the MCP servers on devices with the registry...' }
+    # The same server is often on many devices, so each one is compared once
+    foreach ($group in @($remote | Group-Object { '{0}|{1}' -f (Get-ServerAddressKey $_.Address), (Get-ServerNameKey $_.Name) })) {
+        $address = Get-ServerAddressKey $group.Group[0].Address; $name = Get-ServerNameKey $group.Group[0].Name
+        $likely = @(Select-RegistryCandidates -Server $group.Group[0] -Packages $packages); $same = @(); $read = @()
+        foreach ($near in $true, $false) {
+            $step = @($likely | Where-Object { $_.Near -eq $near } | ForEach-Object { $_.Package }); $read += $step
+            $unread = @($step | Where-Object { $null -eq $_.Contents })
+            if ($unread.Count) {
+                $details = Get-PackageDetailMap -Ids @($unread | ForEach-Object { $_.Id })
+                foreach ($p in $unread) { if ($details[$p.Id]) { $p.Contents = @(Get-CatalogToolContents $details[$p.Id]) } }
+            }
+            $same = @($step | Where-Object { @($_.Contents | Where-Object { $_.Address -and (Get-ServerAddressKey $_.Address) -eq $address }).Count })
+            if ($same.Count) { break }
+        }
+        if ($same.Count) {
+            $open = @($same | Where-Object { $_.Status -ne 'Blocked' })
+            $shown = if ($open.Count) { $open[0] } else { $same[0] }
+            $answer = if ($open.Count) { 'Yes' } else { 'Yes, blocked' }
+            $info = 'Yes, as {0} ({1}, {2}). A block in the registry does not stop a local agent that connects to the address directly.' -f $shown.Name, $shown.Publisher, $shown.Status.ToLowerInvariant()
+        } elseif (@($read | Where-Object { $null -eq $_.Contents }).Count) {
+            $answer = 'Not checked'; $info = 'Not checked: a registry package with a similar name could not be read. Refresh to try again.'
+        } else {
+            $answer = 'Not found'; $info = 'Not found among the registry packages named like this server or its site.'
+            $twin = @($read | Where-Object { (Get-ServerNameKey $_.Name) -eq $name -and @($_.Contents | Where-Object { $_.Address }).Count })
+            if ($twin.Count) { $info = 'Not found, but the registry has {0} with the same name at another address: {1}. Check that this server is the one you expect.' -f $twin[0].Name, @($twin[0].Contents | Where-Object { $_.Address })[0].Address }
+        }
+        foreach ($s in $group.Group) { $s.Registry = $answer; $s.RegistryInfo = $info }
+    }
+}
+
+# The skills, plugins and MCP servers of local agents on every onboarded device. -Catalog is the list the servers are compared with.
+function Get-LocalTools {
+    param([ValidateRange(1, 30)][int]$Days = 30, [object[]]$Catalog, [scriptblock]$OnStatus)
+    if ($OnStatus) { & $OnStatus 'Reading skills, plugins and MCP servers on devices...' }
+    $hint = 'Skills, plugins and MCP servers on devices need Advanced Hunting (ThreatHunting.Read.All) and devices onboarded to Microsoft Defender for Endpoint.'
+    $files = @(Invoke-HuntingQuery -Query (Get-LocalSkillQuery -Days $Days) -Hint $hint)
+    $agents = @(Invoke-HuntingQuery -Query (Get-EndpointAiQueries -Days $Days).Agents -Hint $hint)
+    $servers = @(ConvertTo-LocalServerRows -Agents $agents)
+    try { Set-RegistryMatch -Servers $servers -Catalog $Catalog -OnStatus $OnStatus }
+    catch { foreach ($s in $servers) { if (-not $s.Registry) { $s.Registry = 'Not checked'; $s.RegistryInfo = 'Not checked: ' + $_.Exception.Message } } }
+    @(ConvertTo-LocalSkillRows -Files $files -Agents $agents) + $servers
+}
+
+function Select-ToolRows {
+    param([object[]]$Rows, [ValidateSet('All', 'Plugin', 'Skill', 'McpServer')][string]$Kind = 'All', [ValidateSet('All', 'Catalog', 'Device', 'Unregistered', 'Blocked', 'Here')][string]$Show = 'All', [string]$Text)
+    $want = @{ Plugin = 'Plugin'; Skill = 'Skill'; McpServer = 'MCP server' }[$Kind]
+    @(foreach ($r in @($Rows | Where-Object { $_ })) {
+        if ($want -and $r.Kind -ne $want) { continue }
+        if (($Show -eq 'Catalog' -and $r.Local) -or ($Show -eq 'Device' -and -not $r.Local) -or ($Show -eq 'Blocked' -and $r.Status -ne 'Blocked') -or ($Show -eq 'Here' -and $r.CanBlock)) { continue }
+        if ($Show -eq 'Unregistered' -and (-not $r.Local -or $r.Kind -ne 'MCP server' -or $r.Registry -like 'Yes*')) { continue }
+        if ($Text) {
+            $hay = @($r.Name, $r.Publisher, $r.From, $r.Where, $r.Plugin, $r.Description, $r.Address, $r.Command) -join ' '
+            if ($hay.IndexOf($Text, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        }
+        $r
+    })
+}
+
+function Get-ToolSummaryText {
+    param([object[]]$Rows)
+    $catalog = @($Rows | Where-Object { $_ -and -not $_.Local }); $local = @($Rows | Where-Object { $_ -and $_.Local })
+    $n = { param($Kind, $In = $catalog) @($In | Where-Object { $_.Kind -eq $Kind }).Count }
+    $text = '{0} plugin(s), {1} skill(s) and {2} MCP server package(s) in the catalog, {3} blocked. {4} hold a Copilot agent and can be blocked here; the others only in the Microsoft 365 admin center.' -f
+        (& $n 'Plugin'), (& $n 'Skill'), (& $n 'MCP server'), @($catalog | Where-Object { $_.Status -eq 'Blocked' }).Count, @($catalog | Where-Object { -not $_.CanBlock }).Count
+    if ($local.Count) {
+        $text += ' Local agents on {0} device(s): {1} plugin(s), {2} skill(s) and {3} MCP server(s), {4} of them not in the registry.' -f @($local | ForEach-Object { $_.Device } | Get-Distinct).Count,
+            (& $n 'Plugin' $local), (& $n 'Skill' $local), (& $n 'MCP server' $local), @(Select-ToolRows -Rows $local -Show Unregistered).Count
+    }
+    $text
+}
+
+# One row as Section / Item / Info lines.
+function Get-ToolDetailRows {
+    param([object]$Row)
+    $out = New-Object 'System.Collections.Generic.List[object]'
+    $add = { param([string]$Section, [string]$Item, [string]$Info) if ($Info) { $out.Add([pscustomobject]@{ Section = $Section; Item = $Item; Info = $Info }) } }
+    if ($Row.Local) {
+        $server = $Row.Kind -eq 'MCP server'
+        & $add 'Overview' 'What this shows' $(if ($server) { 'That {0} on {1} was set up with this MCP server, not whether it called it.' -f $Row.From, $Row.Device } else { 'That this {0} is on {1}. Defender does not record whether the tool used it.' -f $Row.Kind.ToLowerInvariant(), $Row.Device })
+        & $add 'Overview' 'Now' $(switch ($Row.Status) { 'Agent removed' { "Defender reports $($Row.From) as removed from this device, so this may no longer be in use." } 'Seen earlier' { "Defender's latest record of $($Row.From) no longer lists it." } })
+        & $add 'Overview' 'In the registry' $Row.RegistryInfo
+        & $add 'Overview' 'Block' $Row.CanBlock
+        & $add 'Overview' 'Part of plugin' $Row.Plugin
+        & $add 'Overview' 'Seen by' $Row.SeenBy
+        & $add 'Overview' 'First / last seen' ("{0}  /  {1}" -f (Format-When $Row.FirstSeen), (Format-When $Row.LastSeen))
+        if ($Row.Files) { & $add 'Files' 'Files written' ('{0}, by {1}' -f $Row.Files, $Row.WrittenBy) }
+        & $add 'Files' 'For example' $Row.Example
+        & $add 'Server' 'Address' $Row.Address
+        & $add 'Server' 'Command' $Row.Command
+        & $add 'Server' 'Set up in' $Row.Config
+        return $out.ToArray()
+    }
+    & $add 'Overview' 'Description' $Row.Description
+    & $add 'Overview' 'Block' $(if ($Row.CanBlock) { $Row.CanBlock } else { 'Can be blocked here. The block covers the whole package: its agent and its skills. An MCP server it uses stays available to other packages.' })
+    foreach ($c in @($Row.Contents | Where-Object { $_ })) { $out.Add($c) }
+    & $add 'Package' 'Publisher' ("{0} ({1})" -f $Row.Publisher, $Row.From)
+    & $add 'Package' 'Version' $Row.Version
+    & $add 'Package' 'Deployed to' $Row.DeployedTo
+    & $add 'Package' 'Package id' $Row.Id
+    $out.ToArray()
+}
+
+function ConvertTo-ToolExportRows {
+    param([object[]]$Rows)
+    @($Rows | Select-Object Name, Kind, Publisher, From, Where, HoldsAgent, AvailableTo, Status, BlockFrom, @{ n = 'CannotBlockBecause'; e = { $_.CanBlock } }, Version, Description, @{ n = 'PackageId'; e = { $_.Id } },
+        @{ n = 'InRegistry'; e = { $_.Registry } }, @{ n = 'RegistryDetail'; e = { $_.RegistryInfo } }, Address, Command, @{ n = 'SetUpIn'; e = { $_.Config } },
+        @{ n = 'PartOfPlugin'; e = { $_.Plugin } }, Files, WrittenBy, Example, @{ n = 'FirstSeen'; e = { Format-When $_.FirstSeen } }, @{ n = 'LastSeen'; e = { Format-When $_.LastSeen } })
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -2039,26 +2658,38 @@ function ConvertTo-Re2Literal {
     $Text -replace '([\\.+*?()|\[\]{}^$])', '\$1'
 }
 
-# A pattern for one file path in which any version folder (Claude_1.52.3.0_x64, 1.0.87) matches whatever version it is.
+# The folder separator of a path as Defender reports it: a backslash on Windows, a slash on macOS and Linux.
+function Get-PathSeparator {
+    param([string]$Path)
+    if ($Path.Contains('\')) { '\' } else { '/' }
+}
+
+# A pattern for one file path in which any version folder (Claude_1.52.3.0_x64, 1.0.87) matches whatever version it is, and
+# nothing beyond that one folder.
 function ConvertTo-PathRegex {
     param([string]$Path)
-    $parts = foreach ($segment in ($Path -split '\\')) {
-        if ($segment -match '^(?<pre>[^\d]*?)(?<ver>\d+(\.\d+)+.*)$') { (ConvertTo-Re2Literal $Matches['pre']) + '[^\\]+' }
+    $sep = Get-PathSeparator $Path
+    $parts = foreach ($segment in $Path.Split([char]$sep)) {
+        if ($segment -match '^(?<pre>[^\d]*?)(?<ver>\d+(\.\d+)+.*)$') { (ConvertTo-Re2Literal $Matches['pre']) + '[^\\/]+' }
         else { ConvertTo-Re2Literal $segment }
     }
-    $parts -join '\\'
+    $parts -join (ConvertTo-Re2Literal $sep)
 }
 
 # A path as people read it: any version folder shows as <version>, which is what the rule matches.
 function ConvertTo-PathDisplay {
     param([string]$Path)
-    (($Path -split '\\') | ForEach-Object { if ($_ -match '^(?<pre>[^\d]*?)(?<ver>\d+(\.\d+)+.*)$') { $Matches['pre'] + '<version>' } else { $_ } }) -join '\'
+    $sep = Get-PathSeparator $Path
+    ($Path.Split([char]$sep) | ForEach-Object { if ($_ -match '^(?<pre>[^\d]*?)(?<ver>\d+(\.\d+)+.*)$') { $Matches['pre'] + '<version>' } else { $_ } }) -join $sep
 }
 
-# Files the rule would match. Windows and Microsoft's own app packages are never included. -Raw gives the paths as seen, not the readable form.
+# Files the operating system or Microsoft's own app packages hold. A rule never matches these.
+$script:ProtectedPathPattern = '(?i)^[a-z]:\\windows\\|\\WindowsApps\\Microsoft\.|^/(System|bin|sbin|usr/(bin|sbin|lib|libexec))/'
+
+# Files the rule would match, leaving out protected ones. -Raw gives the paths as seen, not the readable form.
 function Get-LocalAgentBlockPaths {
     param([object]$Row, [switch]$Raw)
-    $paths = @($Row.Evidence.Processes | Where-Object { $_.Path -and $_.Path -notmatch '(?i)^[a-z]:\\windows\\' -and $_.Path -notmatch '(?i)\\WindowsApps\\Microsoft\.' } | ForEach-Object { $_.Path })
+    $paths = @($Row.Evidence.Processes | Where-Object { $_.Path -and $_.Path -notmatch $script:ProtectedPathPattern } | ForEach-Object { $_.Path })
     if ($Raw) { @($paths | Get-Distinct) } else { @($paths | ForEach-Object { ConvertTo-PathDisplay $_ } | Get-Distinct) }
 }
 
@@ -2068,7 +2699,7 @@ function Test-LocalAgentBlockable {
     if (-not $Row.DeviceId) { return 'Defender gave no device id for it.' }
     if ($script:NotBlockable -contains $Row.ToolKey) { return 'It is not a program of its own. Block the agent that uses it instead.' }
     if (@($Row.Evidence.Processes | Where-Object { $_.Path }).Count -eq 0) { return 'No program file was seen in this period, so there is nothing to match.' }
-    if ((Get-LocalAgentBlockPaths -Row $Row -Raw).Count -eq 0) { return 'Its files are in the Windows folder or in one of Microsoft''s own app packages, which are protected. Manage those with Intune or the admin center.' }
+    if ((Get-LocalAgentBlockPaths -Row $Row -Raw).Count -eq 0) { return 'Its files are in the Windows folder, the system folders of macOS or Linux, or one of Microsoft''s own app packages, which are protected. Manage those with Intune or the admin center.' }
     ''
 }
 
@@ -2396,7 +3027,7 @@ function Get-AgentIdentityIds {
 
 # The agent identities Entra ID Protection currently rates as at risk or confirmed compromised.
 function Get-EntraRiskyAgentIds {
-    foreach ($r in (Get-GraphAll -Uri $script:RiskBase)) { if ([string]$r.riskState -in 'atRisk', 'confirmedCompromised') { [string]$r.id } }
+    foreach ($r in (Get-GraphAll -Uri $script:RiskBase)) { if (Test-ActiveRisk -State ([string]$r.riskState) -Level ([string]$r.riskLevel)) { [string]$r.id } }
 }
 
 # Ask Entra's What If evaluator which block policies apply when an agent identity, at a risk level, requests a token for a resource.
@@ -3487,7 +4118,7 @@ function Get-AgentAlertDetailRows {
 
 # ---------------------------------------------------------------------------------------------
 # MCP access: which agent may reach which MCP server, which servers it sets up and which it calls, and a block for one agent
-# and one server. Agent 365's Tools registry, and its Block switch that applies to every agent at once, have no public API, so
+# and one server. The Block switch of Agent 365's Tools registry, which applies to every agent at once, has no public API, so
 # this view joins three other sources:
 #   - Entra permissions. Each Microsoft MCP server is its own application with the delegated scope Tools.ListInvoke.All.
 #     Agents set up before that hold shared scopes (McpServers.<Name>.All) on the one "Agent Tools" application. A grant to a
@@ -3956,7 +4587,7 @@ function New-McpAccessRows {
         if (-not $script:McpLabels.ContainsKey($sk) -and [string]$d.Endpoint -match '/servers/(mcp_[A-Za-z0-9]+)') { $sk = ConvertTo-McpServerKey $Matches[1] }
         $r = & $rowFor $t $sk ([string]$d.Server)
         $r.Declared = $true
-        $r.DeclaredAs = (@(@($r.DeclaredAs) + ('{0}{1}' -f $d.Server, $(if ($d.Endpoint) { " ($($d.Endpoint))" } else { '' }))) | Where-Object { $_ } | Get-Distinct) -join '; '
+        $r.DeclaredAs = (@(@($r.DeclaredAs) + ('{0}{1}' -f $d.Server, $(if ($d.Endpoint) { " ($(Protect-Url ([string]$d.Endpoint)))" } else { '' }))) | Where-Object { $_ } | Get-Distinct) -join '; '
     }
 
     # Tool calls, tied to an agent through the ids the event carries.
@@ -4846,7 +5477,7 @@ function Select-McpPermissionUndoChanges {
     Select-McpInheritUndoChanges @($Changes | Where-Object { $_ -and $_.Via -eq 'inheritance' })
     $items = @($Changes | Where-Object { $_ -and $_.Via -eq 'grant' -and $_.ClientId -match $script:GuidPattern -and $_.ResourceId -match $script:GuidPattern })
     if ($items.Count -eq 0) { return }
-    $clients = Invoke-GraphBatch -Version beta -Requests @($items | ForEach-Object { $_.ClientId } | Get-Distinct | ForEach-Object { @{ id = $_; method = 'GET'; url = "/servicePrincipals/$_`?`$select=id" } }) -Activity 'Checking the agents in the log'
+    $clients = Invoke-GraphBatch -Version beta -Requests @($items | ForEach-Object { $_.ClientId } | Get-Distinct | ForEach-Object { @{ id = $_; method = 'GET'; url = "/servicePrincipals/$_`?`$select=id,displayName" } }) -Activity 'Checking the agents in the log'
     $resources = Invoke-GraphBatch -Requests @($items | ForEach-Object { $_.ResourceId } | Get-Distinct | ForEach-Object { @{ id = $_; method = 'GET'; url = "/servicePrincipals/$_`?`$select=id,appId,oauth2PermissionScopes" } }) -Activity 'Checking the MCP servers in the log'
     $agentUsers = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     if (@($items | Where-Object { $_.ConsentType -eq 'Principal' }).Count) { foreach ($list in @((Get-AgentUserIdsByIdentity).Values)) { foreach ($u in @($list)) { [void]$agentUsers.Add([string]$u) } } }
@@ -4871,6 +5502,7 @@ function Select-McpPermissionUndoChanges {
             elseif (@(([string]$it.CreateScope).Split(' ', [StringSplitOptions]::RemoveEmptyEntries) | Where-Object { $published -notcontains $_ }).Count) { $why = 'the grant to create holds a scope the server does not publish' }
         }
         if ($why) { Write-Warning ("Undo leaves out {0} / {1} ({2}): {3}." -f $it.Agent, $it.Server, $it.Scope, $why); continue }
+        $it.ClientName = [string]$c.Body.displayName
         $it
     }
 }
@@ -4881,7 +5513,7 @@ function Select-McpInheritUndoChanges {
     param([object[]]$Changes)
     $items = @($Changes | Where-Object { $_ -and $_.BlueprintObjectId -match $script:GuidPattern -and $_.ResourceAppId -match $script:GuidPattern })
     if ($items.Count -eq 0) { return }
-    $apps = Invoke-GraphBatch -Requests @($items | ForEach-Object { $_.BlueprintObjectId } | Get-Distinct | ForEach-Object { @{ id = $_; method = 'GET'; url = "/applications/$_`?`$select=id,appId" } }) -Activity 'Checking the blueprints in the log'
+    $apps = Invoke-GraphBatch -Requests @($items | ForEach-Object { $_.BlueprintObjectId } | Get-Distinct | ForEach-Object { @{ id = $_; method = 'GET'; url = "/applications/$_`?`$select=id,appId,displayName" } }) -Activity 'Checking the blueprints in the log'
     $sps = Get-ServicePrincipalsByAppId -AppIds @($items | ForEach-Object { $_.ResourceAppId } | Get-Distinct) -Select 'appId,oauth2PermissionScopes' -Activity 'Checking the MCP servers in the log'
     foreach ($it in $items) {
         $a = $apps[$it.BlueprintObjectId]
@@ -4894,6 +5526,7 @@ function Select-McpInheritUndoChanges {
                elseif (-not (Test-OneMcpScope $it.Scope) -or $published -notcontains $it.Scope) { 'the server does not publish that scope' }
                elseif (@($named | Where-Object { $published -notcontains $_ }).Count) { 'an inheritance logged names a scope the server does not publish' }
         if ($why) { Write-Warning ("Undo leaves out {0} / {1} ({2}): {3}." -f $it.Agent, $it.Server, $it.Scope, $why); continue }
+        $it.ClientName = [string]$app.displayName
         $it
     }
 }
@@ -4904,7 +5537,7 @@ function Show-McpPermissionPlan {
     param([object[]]$Plan)
     foreach ($grp in @($Plan | Group-Object Agent)) {
         Write-Host ("`n{0}" -f $grp.Name) -ForegroundColor Cyan
-        $grp.Group | Format-Table -Wrap @{ n = 'server'; e = { $_.Server }; Width = 26 }, @{ n = 'scope'; e = { $_.Scope }; Width = 30 },
+        $grp.Group | ConvertTo-ConsoleSafe | Format-Table -Wrap @{ n = 'server'; e = { $_.Server }; Width = 26 }, @{ n = 'scope'; e = { $_.Scope }; Width = 30 },
             @{ n = 'how'; e = { if ($_.ClientName) { '{0} ({1})' -f $_.Lever, $_.ClientName } else { $_.Lever } }; Width = 30 }, @{ n = 'result'; e = { $_.Effect }; Width = 30 } | Out-Host
         foreach ($w in @($grp.Group | ForEach-Object { $_.Why } | Get-Distinct)) { Write-Host "  $w" -ForegroundColor DarkGray }
     }
@@ -5054,17 +5687,24 @@ function Get-AgentRiskStates {
     $states
 }
 
+# Is a risk still active? Entra keeps the state atRisk on an agent whose level has gone back to none, and such an agent is not at risk.
+function Test-ActiveRisk {
+    param([string]$State, [string]$Level)
+    $State -eq 'confirmedCompromised' -or ($State -eq 'atRisk' -and $Level -ne 'none')
+}
+
 function Format-AgentRisk {
     param([object]$State)
     if (-not $State) { return 'unknown' }
     if ($State.State -in 'none', '') { return 'not flagged' }
+    if ($State.State -eq 'atRisk' -and $State.Level -eq 'none') { return 'no current risk' }
     '{0} ({1})' -f $State.Level, $State.State
 }
 
 function Show-RiskPreview {
     param([object[]]$Packages, [hashtable]$States)
     $Packages | Select-Object @{ n = 'agent'; e = { $_.displayName } }, @{ n = 'platform'; e = { $_.platform } },
-        @{ n = 'Entra risk now'; e = { Format-AgentRisk $States[[string]$_.agentIdentityId] } } | Format-Table -AutoSize | Out-Host
+        @{ n = 'Entra risk now'; e = { Format-AgentRisk $States[[string]$_.agentIdentityId] } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
 }
 
 # What to know before dismissing: an identity Entra had flagged before it was confirmed loses that earlier risk too, and a
@@ -5072,24 +5712,29 @@ function Show-RiskPreview {
 function Get-DismissNote {
     param([object[]]$Records)
     $notes = @()
-    $was = @($Records | Where-Object { [string]$_.WasRiskState -eq 'atRisk' } | ForEach-Object { $_.DisplayName })
+    $was = @($Records | Where-Object { [string]$_.WasRiskState -eq 'atRisk' -and [string]$_.WasRiskLevel -ne 'none' } | ForEach-Object { $_.DisplayName })
     if ($was.Count) { $notes += 'Already at risk in Entra before it was confirmed: {0}. Dismissing clears that earlier risk too.' -f ($was -join ', ') }
     $unseen = @($Records | Where-Object { [string]$_.Verified -eq 'False' } | ForEach-Object { $_.DisplayName })
     if ($unseen.Count) { $notes += 'Entra had not shown the confirmation yet for: {0}. If it appears later, dismiss it again.' -f ($unseen -join ', ') }
     $notes -join ' '
 }
-# Confirm each agent's Entra identity as compromised, or dismiss its risk. The state before is read first and logged; an
-# identity already in the target state is skipped. Entra applies the change a minute or two after it accepts the request, so
-# the new state is read back for up to -WaitSeconds. One that has not shown it by then is logged as accepted but not verified.
+# Confirm each agent's Entra identity as compromised, dismiss its risk, or confirm it as safe (the risk was a false alarm). The state
+# before is read first and logged; an identity already in the target state, or with no risk to clear, is skipped. Entra applies the
+# change a minute or two after it accepts the request, so the new state is read back for up to -WaitSeconds. One that has not shown it
+# by then is logged as accepted but not verified.
 function Invoke-AgentRiskAction {
-    param([object[]]$Packages, [ValidateSet('confirmCompromised', 'dismiss')][string]$Action = 'confirmCompromised',
+    param([object[]]$Packages, [ValidateSet('confirmCompromised', 'dismiss', 'confirmSafe')][string]$Action = 'confirmCompromised',
           [ValidateRange(0, 900)][int]$WaitSeconds = 240, [switch]$PassThru)
     $targets = @($Packages | Where-Object { $_.agentIdentityId })
     if ($targets.Count -eq 0) { Write-Host 'Nothing to change.'; return }
     $who = (Get-MgContext).Account
     $confirm = $Action -eq 'confirmCompromised'
-    $expected = if ($confirm) { 'confirmedCompromised' } else { 'dismissed' }
-    Write-Host ("`n{0} {1} agent identit{2}:" -f $(if ($confirm) { 'Confirm as compromised' } else { 'Dismiss the risk of' }), $targets.Count, $(if ($targets.Count -eq 1) { 'y' } else { 'ies' })) -ForegroundColor Cyan
+    $expected, $title, $verb, $past = switch ($Action) {
+        'confirmCompromised' { 'confirmedCompromised', 'Confirm as compromised', 'confirm as compromised', 'confirmed' }
+        'confirmSafe'        { 'confirmedSafe', 'Confirm as safe', 'confirm as safe', 'confirmed as safe' }
+        default              { 'dismissed', 'Dismiss the risk of', 'dismiss the risk', 'dismissed' }
+    }
+    Write-Host ("`n{0} {1} agent identit{2}:" -f $title, $targets.Count, $(if ($targets.Count -eq 1) { 'y' } else { 'ies' })) -ForegroundColor Cyan
     $before = Get-AgentRiskStates @($targets | ForEach-Object { $_.agentIdentityId })
     $recs = New-Object 'System.Collections.Generic.List[object]'; $sent = New-Object 'System.Collections.Generic.List[object]'; $skip = 0; $fail = 0
     foreach ($p in $targets) {
@@ -5101,12 +5746,12 @@ function Invoke-AgentRiskAction {
             WasRiskLevel = $(if ($prev) { $prev.Level } else { '' }); WasRiskState = $(if ($prev) { $prev.State } else { '' })
             NowRiskLevel = ''; NowRiskState = ''; Verified = ''; Result = ''; Error = ''
         }
-        $already = if (-not $prev) { $false } elseif ($confirm) { $prev.State -eq 'confirmedCompromised' } else { $prev.State -notin 'atRisk', 'confirmedCompromised' }
+        $already = if (-not $prev) { $false } elseif ($confirm) { $prev.State -eq 'confirmedCompromised' } else { -not (Test-ActiveRisk -State $prev.State -Level $prev.Level) }
         if ($already) {
             Write-Host ("  SKIP {0}  (Entra risk: {1})" -f $p.displayName, (Format-AgentRisk $prev)) -ForegroundColor DarkGray
             $rec.Result = 'Skipped'; $skip++
         }
-        elseif (-not (Test-Proceed ("{0}: {1}" -f $p.displayName, $(if ($confirm) { 'confirm as compromised' } else { 'dismiss the risk' })) 'Change Entra risk')) { $rec.Result = 'WhatIf' }
+        elseif (-not (Test-Proceed ("{0}: {1}" -f $p.displayName, $verb) 'Change Entra risk')) { $rec.Result = 'WhatIf' }
         else {
             try {
                 Invoke-Graph -Method POST -Uri "$script:RiskBase/$Action" -Body (@{ agentIds = @($idn) } | ConvertTo-Json -Compress) -ContentType 'application/json' | Out-Null
@@ -5142,7 +5787,7 @@ function Invoke-AgentRiskAction {
         if ($rec.Verified) { $seen++; Write-Host ("  OK   {0}  ->  Entra risk: {1}" -f $rec.DisplayName, (Format-AgentRisk ([pscustomobject]@{ Level = $rec.NowRiskLevel; State = $rec.NowRiskState }))) -ForegroundColor Green }
         else { Write-Host ("  SENT {0}  accepted by Entra; the new state is not visible yet and can take a few minutes" -f $rec.DisplayName) -ForegroundColor Yellow }
     }
-    Write-Host ("Done: {0} {1} ({2} seen in Entra), {3} already in that state, {4} failed." -f $sent.Count, $(if ($confirm) { 'confirmed' } else { 'dismissed' }), $seen, $skip, $fail) -ForegroundColor Cyan
+    Write-Host ("Done: {0} {1} ({2} seen in Entra), {3} already in that state, {4} failed." -f $sent.Count, $past, $seen, $skip, $fail) -ForegroundColor Cyan
     if ($sent.Count -gt $seen) { Write-Host 'Check the Risky agents report in Microsoft Entra in a few minutes to see the new state.' -ForegroundColor Yellow }
     $log = @($recs | ForEach-Object { [pscustomobject]$_ })
     Export-ActionLog -Records $log
@@ -5154,7 +5799,187 @@ function Invoke-AgentRiskDismiss {
     param([object[]]$Records, [ValidateRange(0, 900)][int]$WaitSeconds = 240, [switch]$PassThru)
     $packages = @($Records | ForEach-Object { [pscustomobject]@{ id = $_.Id; displayName = $_.DisplayName; agentIdentityId = $_.IdentityId; platform = '' } })
     Invoke-AgentRiskAction -Packages $packages -Action dismiss -WaitSeconds $WaitSeconds -PassThru:$PassThru
-}# ---------------------------------------------------------------------------------------------
+}
+# ---------------------------------------------------------------------------------------------
+# Agent requests: what waits for an administrator on Agents > All agents > Requests, and the policy templates an approval applies.
+# Each kind of request has its own call. Publishing or updating an agent and activating a template need a policy template and an
+# audience; an access request is approved for the person who asked. The API can reject only a request to publish or update.
+# ---------------------------------------------------------------------------------------------
+$script:RequestLabels = @{ publish = 'Publish'; update = 'Update'; activate = 'Activate'; access = 'Access' }
+$script:PolicyTemplateBase = 'https://graph.microsoft.com/beta/copilot/admin/catalog/policyTemplates'
+
+# Every pending request, one row per agent. The people behind a request to activate or access an agent are on the package's detail;
+# a request to publish has no detail yet, so its owner stands for the requester.
+function Get-AgentRequests {
+    $rows = @(Get-GraphAll -Uri ("{0}?`$filter=requestStatus eq 'pending'" -f $Base) | ForEach-Object {
+        $p = ConvertTo-CatalogPackage ([pscustomobject]$_); $kind = [string]$p.requestType
+        [pscustomobject]@{ Id = [string]$p.id; Name = [string]$p.displayName; Kind = $kind; Request = $(if ($script:RequestLabels[$kind]) { $script:RequestLabels[$kind] } else { $kind })
+                           Version = [string]$p.version; From = Get-TypeLabel ([string]$p.type); Platform = (Get-PlatformLabel $p $null); Publisher = [string]$p.publisher
+                           OwnerId = [string]$p.ownerId; RequestedBy = ''; Changed = $(if ($p.lastModifiedDateTime) { [datetimeoffset]$p.lastModifiedDateTime } else { $null })
+                           Description = [string]$p.shortDescription; Individual = @() }
+    })
+    $asked = @($rows | Where-Object { $_.Kind -in 'activate', 'access' })
+    if ($asked.Count) {
+        $res = Invoke-GraphBatch -Version beta -Requests @($asked | ForEach-Object { @{ id = $_.Id; method = 'GET'; url = ('/copilot/admin/catalog/packages/{0}?$select=id,requestMetadata' -f $_.Id) } }) -Activity 'Reading the requests'
+        foreach ($r in $asked) {
+            if (-not $res[$r.Id] -or $res[$r.Id].Status -ne 200) { continue }
+            $r.Individual = @(Get-ItemList $res[$r.Id].Body.requestMetadata.requests | ForEach-Object {
+                [pscustomobject]@{ RequestId = [string]$_.identifier; Version = [string]$_.packageVersion; By = [string]$(if ($_.requestedBy.address) { $_.requestedBy.address } else { $_.requestedBy.name }); When = $_.requestedDateTime } })
+            $r.RequestedBy = @($r.Individual | ForEach-Object { $_.By } | Where-Object { $_ } | Get-Distinct) -join '; '
+            $last = @($r.Individual | Where-Object { $_.When } | ForEach-Object { [datetimeoffset]$_.When } | Sort-Object -Descending)[0]
+            if ($last) { $r.Changed = $last }
+        }
+    }
+    if (Test-GraphScope 'User.Read.All') {
+        $mine = @($rows | Where-Object { -not $_.RequestedBy -and $_.OwnerId })
+        Initialize-UserCache -Ids @($mine | ForEach-Object { $_.OwnerId })
+        foreach ($r in $mine) { $u = Get-UserInfo $r.OwnerId; if ($u.Exists) { $r.RequestedBy = $u.Upn } }
+    }
+    @($rows | Sort-Object @{ e = { $_.Changed }; Descending = $true }, Name)
+}
+
+# The requests as they are exported, with the time written the same way on every computer.
+function ConvertTo-RequestExportRows {
+    param([object[]]$Rows)
+    @($Rows | Where-Object { $_ } | Select-Object Name, Id, Request, Version, From, Platform, Publisher, RequestedBy, @{ n = 'Changed'; e = { Format-When $_.Changed } }, Description)
+}
+
+# The requests for the names or ids given, from the pending ones.
+function Resolve-AgentRequests {
+    param([string[]]$Names, [object[]]$Requests)
+    $found = foreach ($n in $Names) {
+        $hit = @($Requests | Where-Object { $_.Id -eq $n }); if (-not $hit.Count) { $hit = @($Requests | Where-Object { $_.Name -eq $n }) }
+        if (-not $hit.Count) { throw "No pending request for '$n'. Run -PendingRequests to see them." }
+        if ($hit.Count -gt 1) { throw "Several pending requests are for an agent named '$n'. Use the exact id instead." }
+        $hit[0]
+    }
+    @($found | Sort-Object Id -Unique)
+}
+
+# The calls that answer one request, or the reason it cannot be answered here. Principals are { resourceType; resourceId } entries.
+function New-RequestCall {
+    param([object]$Request, [ValidateSet('approve', 'reject')][string]$Decision, [string]$TemplateId, [string]$Audience = 'None', [object[]]$Principals = @(), [string]$Note)
+    $no = { param($Why) [pscustomobject]@{ Calls = @(); Why = $Why } }
+    $root = 'https://graph.microsoft.com/beta/copilot/admin/catalog/packages'
+    $scope = @{ scope = $(switch ($Audience) { 'All' { 'everyone' } 'Some' { 'specificUsers' } default { 'noOne' } })
+                principals = @(if ($Audience -eq 'Some') { $Principals | ForEach-Object { @{ id = [string]$_.resourceId; type = [string]$_.resourceType } } }) }
+    if ($Decision -eq 'reject') {
+        if ($Request.Kind -notin 'publish', 'update') { return & $no "The API can reject only a request to publish or update an agent. Reject this one under Agents > All agents > Requests in the Microsoft 365 admin center." }
+        $body = @{ version = $Request.Version }; if ($Note) { $body.reviewerComment = $Note }
+        return [pscustomobject]@{ Calls = @(@{ Uri = (Get-PackageUri -Id $Request.Id -Root $root -Action 'reject'); Body = $body }); Why = '' }
+    }
+    if ($Request.Kind -eq 'access') {
+        $calls = @($Request.Individual | Where-Object { $_.RequestId -and $_.Version } | ForEach-Object {
+            $body = @{ requestId = $_.RequestId; packageVersion = $_.Version }; if ($Note) { $body.reviewerComment = $Note }
+            @{ Uri = (Get-PackageUri -Id $Request.Id -Root $root -Action 'approve'); Body = $body } })
+        if (-not $calls.Count) { return & $no 'Entra returned no person for this request, so there is nothing to approve. Open it in the Microsoft 365 admin center.' }
+        return [pscustomobject]@{ Calls = $calls; Why = '' }
+    }
+    if ($Request.Kind -notin 'publish', 'update', 'activate') { return & $no "This tool does not know how to approve a request of the kind '$($Request.Kind)'. Open it in the Microsoft 365 admin center." }
+    if (-not $TemplateId) { return & $no 'Choose a policy template.' }
+    if ($Request.Kind -eq 'activate') {
+        $version = @($Request.Individual | ForEach-Object { $_.Version } | Where-Object { $_ })[0]
+        $body = @{ packageVersion = $(if ($version) { $version } else { $Request.Version }); agentManagerScope = $scope; policyTemplateId = $TemplateId; activateEvenIfPolicyFails = $false }
+        return [pscustomobject]@{ Calls = @(@{ Uri = (Get-PackageUri -Id $Request.Id -Root $root -Action 'activate'); Body = $body }); Why = '' }
+    }
+    $scope.policyType = 'allowAccess'
+    [pscustomobject]@{ Calls = @(@{ Uri = (Get-PackageUri -Id $Request.Id -Root $root -Action 'publish'); Body = @{ version = $Request.Version; publishScope = $scope; policyTemplateId = $TemplateId; publishEvenIfPolicyFails = $false } }); Why = '' }
+}
+
+# What a publish or activate answer says went wrong or was tolerated: the call can succeed with a step that failed or only warned.
+function Read-RequestOutcome {
+    param([object]$Response)
+    $steps = @(@(Get-ItemList $Response.stepResults) + @(Get-ItemList $Response.steps) | Where-Object { $_ } | ForEach-Object {
+        [pscustomobject]@{ Name = [string]$(if ($_.step) { $_.step } else { $_.name }); State = [string]$(if ($_.outcome) { $_.outcome } else { $_.status }); Text = [string]$(if ($_.errorMessage) { $_.errorMessage } else { $_.error.message }) } })
+    $bad = @($steps | Where-Object { $_.State -eq 'failed' }); $warned = @($steps | Where-Object { $_.State -like '*warning*' })
+    $text = @($bad + $warned | ForEach-Object { '{0} {1}{2}' -f $_.Name, $_.State, $(if ($_.Text) { ": $($_.Text)" } else { '' }) })
+    [pscustomobject]@{ Failed = [bool]($bad.Count -or $Response.errorMessage); Note = (@(@($text) + [string]$Response.errorMessage | Where-Object { $_ }) -join '; ') }
+}
+
+# Approve or reject each request and log it. Publishing and activating run several steps that Microsoft does not roll back, so a call
+# is never sent again after an error; the message then says to look at the request before trying once more.
+function Invoke-RequestDecision {
+    param([object[]]$Requests, [ValidateSet('approve', 'reject')][string]$Decision, [object]$PolicyTemplate, [string]$Audience = 'None', [object[]]$Principals = @(), [string]$Note, [switch]$PassThru)
+    $who = (Get-MgContext).Account; $done = 0; $fail = 0; $skip = 0
+    $verb = if ($Decision -eq 'approve') { 'Approve' } else { 'Reject' }
+    Write-Host ("`n{0} {1} request(s):" -f $verb, @($Requests).Count) -ForegroundColor Cyan
+    $log = foreach ($r in @($Requests)) {
+        $plan = New-RequestCall -Request $r -Decision $Decision -TemplateId ([string]$PolicyTemplate.Id) -Audience $Audience -Principals $Principals -Note $Note
+        $audienceUsed = $Decision -eq 'approve' -and $r.Kind -ne 'access'
+        $rec = [ordered]@{ Timestamp = (Get-LogTimestamp); Operator = $who; Action = "$($Decision)request"; Id = $r.Id; DisplayName = $r.Name; Request = $r.Request; Version = $r.Version; RequestedBy = $r.RequestedBy
+                           Template = $(if ($audienceUsed) { [string]$PolicyTemplate.Name } else { '' }); AvailableTo = $(if ($audienceUsed) { $Audience } else { '' }); Comment = $Note; Result = ''; Error = '' }
+        if ($plan.Why) {
+            Write-Host ("  SKIP {0}  -> {1}" -f $r.Name, $plan.Why) -ForegroundColor Yellow
+            $rec.Result = 'Skipped'; $rec.Error = $plan.Why; $skip++
+        } elseif (-not (Test-Proceed ("{0}: {1} the request to {2} version {3}" -f $r.Name, $verb.ToLowerInvariant(), $r.Request.ToLowerInvariant(), $r.Version) 'Answer agent request')) { $rec.Result = 'WhatIf' }
+        else {
+            try {
+                $notes = @(foreach ($c in $plan.Calls) {
+                    $out = Read-RequestOutcome (Invoke-Graph -Once -Method POST -Uri $c.Uri -Body ($c.Body | ConvertTo-Json -Depth 6 -Compress) -ContentType 'application/json')
+                    if ($out.Failed) { throw ('The service reported a failed step: {0}' -f $out.Note) }
+                    if ($out.Note) { $out.Note }
+                })
+                $rec.Result = 'Done'; $rec.Error = $notes -join '; '; $done++
+                Write-Host ("  OK   {0}  ->  {1}{2}" -f $r.Name, $(if ($Decision -eq 'approve') { 'approved' } else { 'rejected' }), $(if ($notes.Count) { " (with a warning: $($rec.Error))" } else { '' })) -ForegroundColor Green
+            } catch {
+                $msg = $_.Exception.Message
+                if ($msg -match 'Forbidden|Authorization|Unauthorized|403|Insufficient') { $msg += ' (this needs the AI Administrator or Global Administrator role and the CopilotPackages.ReadWrite.All permission)' }
+                elseif ($Decision -eq 'approve' -and $r.Kind -ne 'access') { $msg += ' (some steps may have been done: check the agent under Requests in the Microsoft 365 admin center before trying again)' }
+                Write-Host ("  FAIL {0}  -> {1}" -f $r.Name, $msg) -ForegroundColor Red
+                $rec.Result = 'Failed'; $rec.Error = $msg; $fail++
+            }
+        }
+        [pscustomobject]$rec
+    }
+    Write-Host ("Done: {0} {1}, {2} skipped, {3} failed." -f $done, $(if ($Decision -eq 'approve') { 'approved' } else { 'rejected' }), $skip, $fail) -ForegroundColor Cyan
+    Export-ActionLog -Records @($log)
+    if ($PassThru) { $log }
+}
+
+# The tenant's policy templates: what an administrator applies to an agent when publishing or activating it.
+function Get-PolicyTemplates {
+    @(Get-GraphAll -Uri $script:PolicyTemplateBase | ForEach-Object { [pscustomobject]@{ Id = [string]$_.id; Name = ([string]$_.displayName).Trim(); Description = [string]$_.description } } | Sort-Object Name)
+}
+
+function Resolve-PolicyTemplate {
+    param([string]$Name, [object[]]$Templates)
+    $hit = @($Templates | Where-Object { $_.Id -ceq $Name }); if (-not $hit.Count) { $hit = @($Templates | Where-Object { $_.Name -eq $Name.Trim() }) }
+    if ($hit.Count -gt 1) { throw "Several policy templates are named '$Name'. Use the exact id from -PolicyTemplates -OutFile." }
+    if (-not $hit.Count) { throw ("No policy template named '{0}'. The tenant has: {1}." -f $Name, (@($Templates | ForEach-Object { $_.Name }) -join '; ')) }
+    $hit[0]
+}
+
+# The policies in a template, by the names Microsoft gives them, with the choices it makes in each.
+function Get-PolicyTemplatePolicies {
+    param([string]$TemplateId)
+    $uri = '{0}/{1}' -f $script:PolicyTemplateBase, [uri]::EscapeDataString($TemplateId)
+    $detail = Invoke-Graph -Uri $uri
+    $about = @{}; foreach ($d in @(Get-GraphAll -Uri "$uri/policyDefinitions")) { $about[[string]$d.id] = $d }
+    @(Get-ItemList $detail.policyConfiguration.policies | ForEach-Object {
+        $d = $about[[string]$_.definitionId]
+        [pscustomobject]@{ Policy = $(if ($d.displayName) { [string]$d.displayName } else { [string]$_.definitionId }); Required = $(if ([string]$d.requirement -eq 'mandatory') { 'Yes' } else { 'No' }); Settings = @(Get-ItemList $_.selections).Count; Id = [string]$_.definitionId }
+    })
+}
+
+# Who used an agent in the last 30 days, from the catalog's own usage report: runs over 30 and 7 days and the last day of use.
+function Get-PackageUsers {
+    param([string]$Id)
+    $uri = (Get-PackageUri -Id $Id -Root 'https://graph.microsoft.com/beta/copilot/admin/catalog/packages') + '/agentUsage'
+    $users = [System.Collections.Generic.List[object]]::new()
+    for ($page = 0; $uri -and $page -lt 20; $page++) {
+        $r = Invoke-Graph -Uri $uri
+        foreach ($u in @(Get-ItemList $r.users)) { $users.Add($u) }
+        $uri = [string]$(if ($r.'users@odata.nextLink') { $r.'users@odata.nextLink' } else { $r.'@odata.nextLink' })
+    }
+    Initialize-UserCache -Ids @($users | ForEach-Object { [string]$_.userId })
+    $metric = { param($User, $Name, $Days) [int](@($User.metrics | Where-Object { $_.name -eq $Name -and (-not $Days -or [int]$_.reportingWindowDays -eq $Days) })[0].value) }
+    @($users | ForEach-Object {
+        $who = if ($_.userPrincipalName) { [string]$_.userPrincipalName } else { $info = Get-UserInfo ([string]$_.userId); if ($info.Exists) { $info.Upn } else { [string]$_.userId } }
+        [pscustomobject]@{ User = $who; Runs30 = (& $metric $_ 'invocations' 30); Runs7 = (& $metric $_ 'invocations' 7); Exceptions = (& $metric $_ 'exceptions' 0); LastActive = $(if ($_.lastActivityText -is [datetime]) { '{0:yyyy-MM-dd}' -f $_.lastActivityText } else { [string]$_.lastActivityText -replace 'T.*$', '' }) }
+    } | Sort-Object @{ e = { -$_.Runs30 } }, User)
+}
+
+# ---------------------------------------------------------------------------------------------
 # Policy file: declare rules once, review the plan, apply it. Conditions inside a rule combine
 # with AND (or OR when "match": "any"). Without -Apply nothing is changed.
 # ---------------------------------------------------------------------------------------------
@@ -5271,20 +6096,43 @@ function Get-PolicyPlan {
 }
 
 # Show the plan, then apply it when asked. One confirmation covers the whole plan.
+# What a rule's action sets besides the agents it matched, shown before the one confirmation for the whole plan: the identity that
+# a block also disables, and who a restriction lets use the agents.
+function Get-PolicyStepDetail {
+    param([object]$Step)
+    switch ($Step.Action) {
+        { $_ -in 'block', 'unblock' } { if ($Step.DisableIdentity) { 'also disables the Entra agent identity' } else { '' } }
+        'restrict' {
+            $r = $Step.Restrict
+            $who = if ($r.OwnerOnly) { 'the owner only' } else { switch ($r.To) { 'None' { 'nobody' } 'All' { 'everyone' } 'Some' { 'the users and groups listed only' } default { [string]$r.To } } }
+            $parts = @("available to $who")
+            if (@($r.Users).Count) { $parts += 'users: ' + (@($r.Users) -join ', ') }
+            if (@($r.Groups).Count) { $parts += 'groups: ' + (@($r.Groups) -join ', ') }
+            if ($r.IncludeDeployment) { $parts += 'deployment too' }
+            $parts -join '; '
+        }
+        'reassign' { 'new owners are listed with each agent' }
+        default { '' }
+    }
+}
+
 function Invoke-PolicyPlan {
     param([object[]]$Plan, [switch]$Apply)
     Write-Host ''
-    $Plan | Select-Object Rule, Action, @{ n = 'matched'; e = { $_.Matched.Count } }, @{ n = 'would change'; e = { $_.Actionable.Count } } | Format-Table -AutoSize | Out-Host
+    $Plan | Select-Object Rule, Action, @{ n = 'matched'; e = { $_.Matched.Count } }, @{ n = 'would change'; e = { $_.Actionable.Count } }, @{ n = 'details'; e = { Get-PolicyStepDetail $_ } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
     foreach ($step in $Plan) {
         if ($step.Matched.Count -gt 0) {
             Write-Host ("Rule '{0}' ({1}):" -f $step.Rule, $step.Action) -ForegroundColor Cyan
-            $ev = $step.Evidence
-            $step.Matched | Select-Object displayName, id, isBlocked, type, @{ n = 'availableTo'; e = { Get-AccessLabel $_.availableTo } }, @{ n = 'evidence'; e = { $ev[$_.id] } } | Format-Table -AutoSize -Wrap | Out-Host
+            $ev = $step.Evidence; $proposals = $step.Proposals
+            $columns = @('displayName', 'id', 'isBlocked', 'type', @{ n = 'availableTo'; e = { Get-AccessLabel $_.availableTo } }, @{ n = 'evidence'; e = { $ev[$_.id] } })
+            if ($step.Action -eq 'reassign') { $columns += , @{ n = 'newOwner'; e = { if ($proposals -and $proposals.ContainsKey($_.id)) { $proposals[$_.id].Proposed } } } }
+            $step.Matched | Select-Object -Property $columns | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
         }
     }
     $total = ($Plan | Where-Object { $_.Action -ne 'report' } | ForEach-Object { $_.Actionable.Count } | Measure-Object -Sum).Sum
     if (-not $Apply) { Write-Host ("Plan only: {0} change(s) pending. Add -Apply to run it." -f [int]$total) -ForegroundColor Yellow; return }
     if (-not $total) { Write-Host 'Nothing to change.'; return }
+    foreach ($step in $Plan) { if ($step.Action -in 'block', 'unblock') { Show-NotifyPreview -Packages $step.Actionable -Action $step.Action } }
     if (-not (Confirm-Batch -Count $total -Action 'apply')) { Write-Host 'Cancelled.'; return }
     $identityBefore = $script:DisableIdentity
     foreach ($step in $Plan) {
@@ -5404,7 +6252,7 @@ function Get-AgentInfoTable {
                ' | project TitleId = tolower(tostring(r.titleId)), Name, Platform, Channels, Model, PublishedStatus, LifecycleStatus,' +
                ' EntraAgentID = tostring(EntraAgentID), EntraBlueprintID = tostring(EntraBlueprintID), Owners, SharedWith, DeclaredTools, McpServers,' +
                ' AgentGuid = tostring(AgentId), SourceAgentId = tostring(SourceAgentId), ObservabilityId = tostring(ObservabilityID), BotId = tostring(r.botId),' +
-               ' DeclaredDataSources, Capabilities, ConnectedAgents, Endpoints, Triggers, Instructions = substring(tostring(Instructions), 0, 1500)'
+               ' DeclaredDataSources, Capabilities, ConnectedAgents, Endpoints, Triggers, TagNames = extract_all(@''"name":"([^"]*)"'', tostring(r.titleTags)), Instructions = substring(tostring(Instructions), 0, 1500)'
         $rows = Invoke-HuntingQuery -Query $kql -Hint 'Detail columns need Defender Advanced Hunting (ThreatHunting.Read.All).'
         foreach ($row in $rows) {
             if (-not $row.TitleId) { continue }
@@ -5425,6 +6273,7 @@ function Get-AgentInfoTable {
                 Triggers = @(ConvertTo-ObjectList $row.Triggers | ForEach-Object { "$_" } | Where-Object { $_ })
                 Instructions = [string]$row.Instructions
                 AgentKeys = @($row.AgentGuid, $row.SourceAgentId, $row.ObservabilityId, $row.EntraAgentId, $row.EntraAgentID, $row.BotId | Where-Object { $_ })
+                Tags = @(ConvertTo-ObjectList $row.TagNames | ForEach-Object { "$_" } | Where-Object { $_ })
             }
         }
         return $table
@@ -5440,7 +6289,7 @@ function Get-AgentInfoTable {
                ' AgentGuid = tostring(AgentId), SourceAgentId = tostring(SourceAgentId), ObservabilityId = tostring(ObservabilityID), EntraAgentId = tostring(EntraAgentID), BotId = tostring(r.botId),' +
                ' ToolCount = array_length(todynamic(DeclaredTools)), McpCount = array_length(todynamic(McpServers)),' +
                ' ToolNames = extract_all(@''\\?"name\\?":\\?"([^"\\]*)'', tostring(DeclaredTools)), McpNames = extract_all(@''\\?"name\\?":\\?"([^"\\]*)'', tostring(McpServers)),' +
-               ' DeclaredDataSources, Capabilities, SharedCount = array_length(todynamic(SharedWith))'
+               ' DeclaredDataSources, Capabilities, TagNames = extract_all(@''"name":"([^"]*)"'', tostring(r.titleTags)), SharedCount = array_length(todynamic(SharedWith))'
         if ($chunks -gt 1) { Write-Progress -Activity 'Reading Defender agent records' -Status ("part {0} of {1}" -f ($k + 1), $chunks) -PercentComplete (100 * $k / $chunks) }
         foreach ($row in (Invoke-HuntingQuery -Query $kql -Hint 'Agent records need Defender Advanced Hunting (ThreatHunting.Read.All).')) {
             if (-not $row.TitleId) { continue }
@@ -5453,6 +6302,7 @@ function Get-AgentInfoTable {
                 Capabilities = @(ConvertTo-ObjectList $row.Capabilities | ForEach-Object { "$_" } | Where-Object { $_ })
                 ConnectedAgents = @(); SharedWith = @(); SharedCount = [int]$row.SharedCount; Owners = @(); Endpoints = @(); Triggers = @(); Instructions = ''
                 AgentKeys = @($row.AgentGuid, $row.SourceAgentId, $row.ObservabilityId, $row.EntraAgentId, $row.EntraAgentID, $row.BotId | Where-Object { $_ })
+                Tags = @(ConvertTo-ObjectList $row.TagNames | ForEach-Object { "$_" } | Where-Object { $_ })
             }
         }
     }
@@ -5568,7 +6418,7 @@ function Get-AgentIdentityStateMap {
 # The full picture of one agent. Entra lookups run only when the agent has an identity.
 function Get-AgentDetail {
     param([object]$Package)
-    $d = ConvertTo-CatalogPackage (Invoke-Graph -Uri "$Base/$($Package.id)")
+    $d = ConvertTo-CatalogPackage (Invoke-Graph -Uri (Get-PackageUri -Id $Package.id))
     $info = (Get-AgentInfoTable -TitleId $Package.id)[$Package.id.ToLowerInvariant()]
     $owner = Get-UserInfo $d.ownerId
     $identity = $null; $perms = @(); $owners = @(); $sponsors = @()
@@ -5582,14 +6432,41 @@ function Get-AgentDetail {
     $count = { param($x) @(Get-ItemList $x).Count }
     $riskEntry = try { Get-AgentRisk $Package } catch { $null }
     $riskInfo = [ordered]@{}
+    $lowerId = ([string]$Package.id).ToLowerInvariant()
+    # Defender declares no skill, and no MCP server for many agents, that the agent's own package does hold.
+    $named = @(@($info.Tools) + @($info.McpServers) | ForEach-Object { [string]$_.Name } | Where-Object { $_ })
+    $holds = @(Get-CatalogToolContents $d | Where-Object { $_.Section -eq 'Skills' -or $named -notcontains $_.Item })
+    $packageServers = @($holds | Where-Object { $_.Section -eq 'MCP servers' })
+    $packageTools = @($packageServers | ForEach-Object { $server = $_.Item; $_.Tools | Where-Object { $named -notcontains $_.Name } | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Type = "In $server"; Description = $_.Description } } })
+    $users = $null; $usersProblem = ''
+    try { $users = @(Get-PackageUsers -Id $Package.id) } catch { $usersProblem = $_.Exception.Message }
+    $usageInfo = [ordered]@{
+        'Active users' = $d.activeUsers; Sessions = $d.totalSessions; 'Last used' = $(if ($d.lastUsedDateTime) { ([datetimeoffset]$d.lastUsedDateTime).ToString('yyyy-MM-dd') } else { 'never' })
+        'Exception rate' = $d.exceptionRate; 'Run time (hours)' = $d.totalRunTimeInHours
+        'Used by (30 days)' = $(if ($usersProblem) { "could not be read: $usersProblem" } elseif ($users.Count) { "$($users.Count) user(s)" } else { 'nobody the usage report lists' })
+    }
+    foreach ($u in @($users | Select-Object -First 50)) { $usageInfo["  $($u.User)"] = '{0} run(s) in 30 days, {1} in the last 7{2}{3}' -f $u.Runs30, $u.Runs7, $(if ($u.LastActive) { ", last on $($u.LastActive)" } else { '' }), $(if ($u.Exceptions) { ", $($u.Exceptions) failed" } else { '' }) }
+    if (@($users).Count -gt 50) { $usageInfo['  More'] = "$($users.Count - 50) more user(s); -AgentUsers lists users per agent from telemetry" }
+    try {
+        $nodes = try { @(Get-AgentRiskIndicators) } catch { @() }
+        $rated = (Get-RiskLevelMap -Levels @(Get-AgentRiskLevels) -Nodes $nodes)[$lowerId]
+        if ($rated) {
+            $riskInfo['Risk level'] = $rated.Level + $(if ($rated.Level -eq 'Not applicable') { ': Defender gives no overall level for this platform' } else { '' })
+            $with = { param($Level, $Items) $Level + $(if (@($Items).Count) { ': ' + (@($Items) -join '; ') } else { '' }) }
+            $riskInfo['  Exposure'] = & $with $rated.Exposure $rated.ExposureIndicators
+            $riskInfo['  Blast radius'] = & $with $rated.BlastRadius $rated.BlastIndicators
+            $riskInfo['  Runtime'] = & $with $rated.Runtime $rated.RuntimeAlerts
+            $n = 0; foreach ($t in $rated.Recommendations) { $n++; $riskInfo["  Recommendation $n"] = $t }
+            if ($rated.Modified) { $riskInfo['  Last changed'] = $rated.Modified.ToString('yyyy-MM-dd') }
+        } else { $riskInfo['Risk level'] = 'not rated by Defender' }
+    } catch { $riskInfo['Risk level'] = 'could not be read: ' + $_.Exception.Message }
     if ($riskEntry) {
         $riskInfo['Severity'] = $riskEntry.Severity; $riskInfo['Alerts (30 days)'] = $riskEntry.AlertCount; $riskInfo['Detections (30 days)'] = $riskEntry.DetectionCount
         $riskInfo['Last signal'] = $(if ($riskEntry.LastAlert) { $riskEntry.LastAlert.ToString('yyyy-MM-dd') })
         $n = 0; foreach ($s in ([string]$riskEntry.Reasons -split '; ')) { if ($s) { $n++; $riskInfo["Signal $n"] = $s } }
     } else { $riskInfo['Security signals (30 days)'] = 'none found' }
     try {
-        $id = ([string]$Package.id).ToLowerInvariant()
-        $mine = @(Get-RiskIndicatorRows -Packages @($Package) -Nodes @(Get-AgentRiskIndicators | Where-Object { $_.TitleIds -contains $id }))
+        $mine = @(Get-RiskIndicatorRows -Packages @($Package) -Nodes @(Get-AgentRiskIndicators | Where-Object { $_.TitleIds -contains $lowerId }))
         $riskInfo['Risk indicators (Defender)'] = if (-not $mine.Count) { 'not assessed' } elseif ($mine[0].Indicators.Count) { $mine[0].Indicators -join '; ' } else { 'none' }
         foreach ($k in @($mine | ForEach-Object { $_.Keys })) { if ($script:RiskIndicatorNotes.ContainsKey($k)) { $riskInfo['  ' + (Get-RiskIndicatorLabel -Key $k)] = $script:RiskIndicatorNotes[$k] } }
     } catch { $riskInfo['Risk indicators (Defender)'] = 'could not be read: ' + $_.Exception.Message }
@@ -5613,6 +6490,7 @@ function Get-AgentDetail {
             Published = $info.PublishedStatus; Lifecycle = $info.LifecycleStatus; Model = $info.Model
             Created = $(if ($d.createdDateTime) { ([datetimeoffset]$d.createdDateTime).ToString('yyyy-MM-dd') }); Modified = $(if ($d.lastModifiedDateTime) { ([datetimeoffset]$d.lastModifiedDateTime).ToString('yyyy-MM-dd') })
             Description = $(if ($d.longDescription) { $d.longDescription } else { $d.shortDescription }); Categories = (@($d.categories) -join ', ')
+            Tags = $(if ($info) { @($info.Tags) -join ', ' } else { '' })
         }
         Sharing = [ordered]@{
             'Who can use it' = $d.availableTo; 'Deployed to' = $d.deployedTo
@@ -5621,6 +6499,9 @@ function Get-AgentDetail {
             Channels = $(if ($info) { $info.Channels -join ', ' } else { '' })
         }
         Tools = @(Get-ItemList $info.Tools); McpServers = @(Get-ItemList $info.McpServers)
+        PackageMcpServers = @($packageServers | ForEach-Object { [pscustomobject]@{ Name = $_.Item; Type = 'In its package'; Description = $_.Info } })
+        PackageTools = @($packageTools); Skills = @($holds | Where-Object { $_.Section -eq 'Skills' } | ForEach-Object { [pscustomobject]@{ Name = $_.Item; Type = 'In its package'; Description = $_.Info } })
+        ToolsSeen = @(); ToolCalls = $null; TelemetryIds = @(@(Get-PackageKeys $d) + @($info.AgentKeys) | Where-Object { $_ } | Get-Distinct)
         DataSources = @(Get-ItemList $info.DataSources); Capabilities = @(Get-ItemList $info.Capabilities); ConnectedAgents = @(Get-ItemList $info.ConnectedAgents); Endpoints = @(Get-ItemList $info.Endpoints)
         Permissions = @($perms)
         Identity = [ordered]@{
@@ -5630,26 +6511,40 @@ function Get-AgentDetail {
             'Blueprint id' = $(if ($identity) { $identity.agentIdentityBlueprintId } else { '' })
             'Identity owners' = ($owners -join ', '); Sponsors = ($sponsors -join ', ')
         }
-        Usage = [ordered]@{
-            'Active users' = $d.activeUsers; Sessions = $d.totalSessions; 'Last used' = $(if ($d.lastUsedDateTime) { ([datetimeoffset]$d.lastUsedDateTime).ToString('yyyy-MM-dd') } else { 'never' })
-            'Exception rate' = $d.exceptionRate; 'Run time (hours)' = $d.totalRunTimeInHours
-        }
+        Usage = $usageInfo
         Risk = $riskInfo
         Instructions = $(if ($info) { $info.Instructions } else { '' })
     }
 }
 
+# Add the tools the agent called in the last 30 days to its record: the number of calls, and the tools whose name is not among those
+# it declares or holds. Telemetry can name a declared tool differently, so such a name is a lead, not proof of an undeclared tool.
+function Add-DetailToolCalls {
+    param([object]$Detail)
+    $calls = @(Select-AgentToolsSeen -Keys $Detail.TelemetryIds -Index (Get-ToolsSeen))
+    $listed = @(@($Detail.Tools) + @($Detail.PackageTools) | ForEach-Object { [string]$_.Name })
+    $Detail.ToolCalls = [int]($calls | Measure-Object Calls -Sum).Sum
+    $Detail.ToolsSeen = @($calls | Where-Object { $listed -notcontains $_.Tool } | ForEach-Object {
+        [pscustomobject]@{ Name = $_.Tool; Type = 'Seen in calls'; Description = '{0} call(s) in 30 days{1}{2}' -f $_.Calls, $(if ($_.Last) { ', last on {0:yyyy-MM-dd}' -f $_.Last } else { '' }), $(if ($_.Server) { ", server $($_.Server)" } else { '' }) }
+    })
+}
+
+function Get-ToolCallNote {
+    param([object]$Detail)
+    if ($null -eq $Detail.ToolCalls) { return 'What the agent declares and what its package holds. Tools it called are not read yet.' }
+    if (-not $Detail.ToolCalls) { return 'No tool calls from this agent in the last 30 days. Only agents that send telemetry report them.' }
+    $other = @($Detail.ToolsSeen).Count
+    '{0} tool call(s) in the last 30 days{1}.' -f $Detail.ToolCalls, $(if ($other) { ", $other tool(s) under a name the agent does not declare. Telemetry can name a declared tool differently" } else { ', all to tools listed here' })
+}
+
 # Hunting results that do not depend on a threshold are cached for ten minutes, keyed by the inputs of the query, so the
 # details window, every threshold of a console filter and every rule of a policy share one run.
 $script:HuntingCache = @{}
+function Test-HuntingCached { param([string]$Key) $hit = $script:HuntingCache[$Key]; [bool]($hit -and ((Get-Date) - $hit.At).TotalMinutes -le 10) }
 function Get-HuntingCached {
     param([string]$Key, [scriptblock]$Read)
-    $hit = $script:HuntingCache[$Key]
-    if (-not $hit -or ((Get-Date) - $hit.At).TotalMinutes -gt 10) {
-        $hit = @{ Value = (& $Read); At = Get-Date }
-        $script:HuntingCache[$Key] = $hit
-    }
-    $hit.Value
+    if (-not (Test-HuntingCached $Key)) { $script:HuntingCache[$Key] = @{ Value = (& $Read); At = Get-Date } }
+    $script:HuntingCache[$Key].Value
 }
 
 function Get-RiskCached {
@@ -5683,9 +6578,57 @@ function Get-PackageRisk {
     }
 }
 
-# Defender's posture risk indicators: the conditions behind the risk level on its AI agents page, such as weak instructions, an
-# active threat or privileged access. Security Exposure Management keeps them as flags on each agent's node in the exposure graph,
-# with the registry id that ties the node to its catalog entry. The risk level itself and each indicator's severity are not there.
+# Defender's risk level per agent, as the Security tab of an agent in the admin center shows it: the overall level, its three parts
+# (exposure, blast radius and runtime) with the indicators behind them, the security recommendations and the alerts. AgentsInfo holds
+# it in a column that Microsoft's schema reference does not list, so a tenant without the column gets no rows rather than an error.
+$script:RiskLevelKql = @'
+AgentsInfo
+| summarize arg_max(Timestamp, *) by AgentId
+| where tostring(LifecycleStatus) !~ "Deleted"
+| extend k = todynamic(column_ifexists("AgentRisk", "")), r = todynamic(RawAgentInfo)
+| where isnotempty(tostring(k.riskLevel))
+| project TitleId = tolower(tostring(r.titleId)), Name, Platform = tostring(Platform), Level = tostring(k.riskLevel), Modified = tostring(k.riskLastModifiedDateTime),
+          Exposure = tostring(k.exposureRisk.riskLevel), BlastRadius = tostring(k.blastRadiusRisk.riskLevel), Runtime = tostring(k.runtimeRisk.riskLevel),
+          ExposureIndicators = k.exposureRisk.riskIndicators, BlastIndicators = k.blastRadiusRisk.riskIndicators,
+          ExposureAdvice = k.exposureRisk.riskRecommendations, BlastAdvice = k.blastRadiusRisk.riskRecommendations, RuntimeAlerts = k.runtimeRisk.alerts
+'@
+
+# A level in words. Defender gives no overall level to an agent on a platform it does not rate, and says notApplicable.
+function Get-RiskLevelLabel {
+    param([string]$Level)
+    if (-not $Level) { return '' }
+    if ($Level -eq 'notApplicable') { return 'Not applicable' }
+    $Level.Substring(0, 1).ToUpperInvariant() + $Level.Substring(1)
+}
+
+# Every agent Defender holds a risk level for, read at most once in ten minutes.
+function Get-AgentRiskLevels {
+    Get-HuntingCached 'risklevels' {
+        @(Invoke-HuntingQuery -Query $script:RiskLevelKql -Hint 'Risk levels come from Defender Advanced Hunting (ThreatHunting.Read.All). Defender rates agents with Microsoft 365 E7, or Agent 365.' | ForEach-Object {
+            [pscustomobject]@{
+                TitleId = [string]$_.TitleId; Name = [string]$_.Name; Platform = [string]$_.Platform; Level = (Get-RiskLevelLabel $_.Level)
+                Exposure = (Get-RiskLevelLabel $_.Exposure); BlastRadius = (Get-RiskLevelLabel $_.BlastRadius); Runtime = (Get-RiskLevelLabel $_.Runtime)
+                ExposureIndicators = @(ConvertTo-ObjectList $_.ExposureIndicators | ForEach-Object { [string]$_ } | Where-Object { $_ })
+                BlastIndicators = @(ConvertTo-ObjectList $_.BlastIndicators | ForEach-Object { [string]$_ } | Where-Object { $_ })
+                Recommendations = @(@(ConvertTo-ObjectList $_.ExposureAdvice) + @(ConvertTo-ObjectList $_.BlastAdvice) | ForEach-Object { [string]$_.title } | Where-Object { $_ } | Get-Distinct)
+                RuntimeAlerts = @(ConvertTo-ObjectList $_.RuntimeAlerts | Where-Object { $_.displayName } | ForEach-Object { '{0}{1}' -f $_.displayName, $(if ($_.severity) { " ($($_.severity))" } else { '' }) } | Get-Distinct)
+                Modified = $(if ($_.Modified) { [datetimeoffset]$_.Modified } else { $null })
+            }
+        })
+    }
+}
+
+# "High (exposure low, blast radius medium, runtime high)"; the parts without a level are left out.
+function Format-AgentRiskLevel {
+    param([object]$Risk)
+    if (-not $Risk) { return '' }
+    $parts = @(@('exposure', $Risk.Exposure), @('blast radius', $Risk.BlastRadius), @('runtime', $Risk.Runtime) | Where-Object { $_[1] -and $_[1] -notin 'None', 'Not applicable' } | ForEach-Object { '{0} {1}' -f $_[0], ([string]$_[1]).ToLowerInvariant() })
+    if ($parts.Count) { '{0} ({1})' -f $Risk.Level, ($parts -join ', ') } else { [string]$Risk.Level }
+}
+
+# Defender's posture risk indicators: the conditions behind the risk level, such as weak instructions, an active threat or
+# privileged access. Security Exposure Management keeps them as flags on each agent's node in the exposure graph, with the registry
+# id that ties the node to its catalog entry.
 $script:RiskIndicatorKql = @'
 ExposureGraphNodes
 | where NodeLabel in ("ai-agent", "copilot-studio-ai-agent")
@@ -5829,8 +6772,61 @@ function Add-RiskDetectionRows {
         $row.Detections = @($row.Detections) + $d
     }
     $all = @(@($Rows) + @($extra.Values))
-    foreach ($r in $all) { $r | Add-Member -NotePropertyName AtRisk -NotePropertyValue ([bool]@($r.Detections | Where-Object { $_.State -in 'atRisk', 'confirmedCompromised' }).Count) -Force }
+    foreach ($r in $all) { $r | Add-Member -NotePropertyName AtRisk -NotePropertyValue ([bool]@($r.Detections | Where-Object { Test-ActiveRisk -State $_.State -Level $_.Level }).Count) -Force }
     @($all | Sort-Object @{ e = { -[int]($_.ActiveThreat -or $_.AtRisk) } }, @{ e = { -($_.Notable + @($_.Detections).Count) } }, Agent)
+}
+
+# Adds Defender's risk level to the indicator rows, by catalog id. A rated agent without a row gets one of its own. The highest level
+# comes first; within a level the order stays as it was.
+function Add-RiskLevelRows {
+    param([object[]]$Rows, [object[]]$Packages, [object[]]$Levels)
+    $nameOf = @{}; foreach ($p in @($Packages)) { if ($p.id) { $nameOf[([string]$p.id).ToLowerInvariant()] = $p } }
+    $rowOf = @{}
+    foreach ($r in @($Rows)) {
+        $r | Add-Member -NotePropertyName Risk -NotePropertyValue $null -Force
+        foreach ($id in @($r.Ids)) { $rowOf[([string]$id).ToLowerInvariant()] = $r }
+    }
+    $extra = [System.Collections.Generic.List[object]]::new()
+    foreach ($l in @($Levels | Where-Object { $_ })) {
+        $row = $rowOf[$l.TitleId]
+        if (-not $row) {
+            $p = $nameOf[$l.TitleId]
+            if (-not $p -and -not (Get-SevRank $l.Level)) { continue }
+            $row = [pscustomobject]@{ Agent = $(if ($p) { [string]$p.displayName } else { $l.Name }); Ids = @($(if ($p) { [string]$p.id })); Platform = $l.Platform; Assessed = $false
+                                      Indicators = @(); Keys = @(); Notable = 0; ActiveThreat = $false; Detections = @(); AtRisk = $false; Risk = $null }
+            $extra.Add($row); if ($p) { $rowOf[$l.TitleId] = $row }
+        }
+        # Two catalog entries of one agent can each have a level: the row keeps the higher.
+        if (-not $row.Risk -or (Get-SevRank $l.Level) -gt (Get-SevRank $row.Risk.Level)) { $row.Risk = $l }
+    }
+    @(@(@($Rows) + $extra.ToArray()) | Where-Object { $_ } | Sort-Object -Stable @{ e = { -(Get-SevRank ([string]$_.Risk.Level)) } })
+}
+
+# Catalog id -> risk level. The catalog can list one agent twice, as a shared and a published entry, and Defender keeps the level
+# under one of them. The exposure graph names both ids on the agent's node, so both entries get the higher level.
+function Get-RiskLevelMap {
+    param([object[]]$Levels, [object[]]$Nodes)
+    $map = @{}
+    foreach ($l in @($Levels | Where-Object { $_.TitleId })) { $map[$l.TitleId] = $l }
+    foreach ($n in @($Nodes | Where-Object { @($_.TitleIds).Count -gt 1 })) {
+        $best = @($n.TitleIds | ForEach-Object { $map[$_] } | Where-Object { $_ } | Sort-Object -Stable @{ e = { -(Get-SevRank $_.Level) } })[0]
+        if (-not $best) { continue }
+        foreach ($id in $n.TitleIds) { if (-not $map[$id] -or (Get-SevRank $best.Level) -gt (Get-SevRank $map[$id].Level)) { $map[$id] = $best } }
+    }
+    $map
+}
+
+# How many agents are at each level, overall and per part, the highest first.
+function Get-RiskLevelSummary {
+    param([object[]]$Levels)
+    foreach ($name in 'High', 'Medium', 'Low', 'None', 'Not applicable') {
+        $row = [pscustomobject]@{ Level = $name; Overall = 0; Exposure = 0; BlastRadius = 0; Runtime = 0 }
+        foreach ($l in @($Levels)) {
+            if ($l.Level -eq $name) { $row.Overall++ }
+            foreach ($part in 'Exposure', 'BlastRadius', 'Runtime') { if ($l.$part -eq $name) { $row.$part++ } }
+        }
+        $row
+    }
 }
 
 # An agent's detections in one line, one entry per type with the latest, the most recent type first:
@@ -5843,40 +6839,45 @@ function Format-RiskDetections {
     }) -join '; ')
 }
 
-# The agents worth listing: those with an indicator other than "Published agent", or with an Entra detection.
+# The agents worth listing: those with an indicator other than "Published agent", with an Entra detection, or rated Medium or High.
 function Select-NotableRiskRows {
     param([object[]]$Rows)
-    @($Rows | Where-Object { $_.Notable -or @($_.Detections | Where-Object { $_ }).Count })
+    @($Rows | Where-Object { $_.Notable -or @($_.Detections | Where-Object { $_ }).Count -or (Get-SevRank ([string]$_.Risk.Level)) -ge 3 })
 }
 
-# Each catalog entry's risk indicators and Entra detections for the console, by catalog id in lower case. Detections are $null
-# when they were not read (no permission), and then rows carry no Entra columns.
+# Each catalog entry's risk level, risk indicators and Entra detections for the console, by catalog id in lower case. Detections are
+# $null when they were not read (no permission), and then rows carry no Entra columns.
 function Get-RiskSignalMap {
-    param([object[]]$Packages, [object[]]$Nodes, [object[]]$Detections, [hashtable]$UsersByIdentity = @{})
+    param([object[]]$Packages, [object[]]$Nodes, [object[]]$Detections, [hashtable]$UsersByIdentity = @{}, [object[]]$Levels = @())
     $rows = @(Get-RiskIndicatorRows -Packages $Packages -Nodes $Nodes)
     if ($null -ne $Detections) { $rows = @(Add-RiskDetectionRows -Rows $rows -Packages $Packages -Detections $Detections -UsersByIdentity $UsersByIdentity) }
+    $rows = @(Add-RiskLevelRows -Rows $rows -Packages $Packages -Levels $Levels)
     $map = @{}
     foreach ($r in $rows) { foreach ($id in @($r.Ids)) { if ($id) { $map[([string]$id).ToLowerInvariant()] = $r } } }
     $map
 }
 
-# The console's cells for one entry: the indicators and the detections as text, each with a value to sort by (an active threat
-# or a detection still at risk first, then how many).
+# The console's cells for one entry: the risk level with its parts, the indicators and the detections as text, each with a value to
+# sort by (an active threat or a detection still at risk first, then how many).
 function Get-RiskSignalCells {
     param([object]$Entry)
     $det = @($Entry.Detections | Where-Object { $_ })
     [pscustomobject]@{
         Indicators = (@($Entry.Indicators) -join '; '); IndicatorsSort = [int]$Entry.Notable + $(if ($Entry.ActiveThreat) { 100 } else { 0 })
         EntraRisk = $(if ($det.Count) { Format-RiskDetections $det } else { '' }); EntraRiskSort = $det.Count + $(if ($Entry.AtRisk) { 1000 } else { 0 })
+        RiskLevel = [string]$Entry.Risk.Level; Exposure = [string]$Entry.Risk.Exposure; BlastRadius = [string]$Entry.Risk.BlastRadius; Runtime = [string]$Entry.Risk.Runtime
+        RiskLevelSort = (Get-SevRank ([string]$Entry.Risk.Level)); ExposureSort = (Get-SevRank ([string]$Entry.Risk.Exposure)); BlastRadiusSort = (Get-SevRank ([string]$Entry.Risk.BlastRadius)); RuntimeSort = (Get-SevRank ([string]$Entry.Risk.Runtime))
     }
 }
 
-# Does an entry match the console's Indicators filter: notable (an indicator besides Published agent), activeThreat, or entra
-# (a detection still at risk)?
+# Does an entry match the console's Indicators filter: high or medium (that risk level or above), notable (an indicator besides
+# Published agent), activeThreat, or entra (a detection still at risk)?
 function Test-RiskSignalMatch {
     param([object]$Entry, [string]$Mode)
     if (-not $Entry) { return $false }
     switch ($Mode) {
+        'high'         { (Get-SevRank ([string]$Entry.Risk.Level)) -ge 4 }
+        'medium'       { (Get-SevRank ([string]$Entry.Risk.Level)) -ge 3 }
         'notable'      { [bool]$Entry.Notable }
         'activeThreat' { [bool]$Entry.ActiveThreat }
         'entra'        { [bool]$Entry.AtRisk }
@@ -5888,7 +6889,7 @@ function Test-RiskSignalMatch {
 function Get-RiskDetectionSummary {
     param([object[]]$Detections)
     @($Detections | Group-Object Label | Sort-Object @{ e = { -$_.Count } }, Name | ForEach-Object {
-        [pscustomobject]@{ Detection = $_.Name; Count = $_.Count; AtRisk = @($_.Group | Where-Object { $_.State -in 'atRisk', 'confirmedCompromised' }).Count
+        [pscustomobject]@{ Detection = $_.Name; Count = $_.Count; AtRisk = @($_.Group | Where-Object { Test-ActiveRisk -State $_.State -Level $_.Level }).Count
                            Identities = @($_.Group | ForEach-Object { $_.IdentityId } | Get-Distinct).Count }
     })
 }
@@ -5905,27 +6906,44 @@ function Test-PermissionMatch {
     }
 }
 
+# Everything an agent can do, one row each: what Defender declares, what its package holds and what it was seen calling.
+function Get-DetailToolRows {
+    param([object]$Detail)
+    foreach ($set in @(@('MCP server', $Detail.McpServers), @('MCP server', $Detail.PackageMcpServers), @('Skill', $Detail.Skills), @('Tool', $Detail.Tools), @('Tool', $Detail.PackageTools), @('Tool', $Detail.ToolsSeen))) {
+        foreach ($i in @(Get-ItemList $set[1])) { [pscustomobject]@{ Kind = $set[0]; Name = $i.Name; Type = $i.Type; Authentication = $i.Authentication; Approval = $i.Approval; Description = $i.Description } }
+    }
+}
+
 # Text rendering of the detail object for the console.
 function Show-AgentDetail {
     param([object]$Detail)
     $section = { param($title, $dict) Write-Host "`n$title" -ForegroundColor Cyan; foreach ($k in $dict.Keys) { if ($null -ne $dict[$k] -and "$($dict[$k])" -ne '') { Write-Host ('  {0,-34} {1}' -f $k, $dict[$k]) } } }
     & $section 'OVERVIEW' $Detail.Overview
     & $section 'SHARING AND AVAILABILITY' $Detail.Sharing
-    Write-Host "`nTOOLS ($($Detail.Tools.Count)) AND MCP SERVERS ($($Detail.McpServers.Count))" -ForegroundColor Cyan
-    if ($Detail.Tools.Count -or $Detail.McpServers.Count) { @($Detail.McpServers | Select-Object @{ n = 'kind'; e = { 'MCP server' } }, Name, Type, Authentication, Approval) + @($Detail.Tools | Select-Object @{ n = 'kind'; e = { 'tool' } }, Name, Type, Authentication, Approval) | Format-Table -AutoSize | Out-Host }
-    else { Write-Host '  (none declared)' }
+    $tools = @(Get-DetailToolRows $Detail)
+    Write-Host ("`nTOOLS ({0}), MCP SERVERS ({1}) AND SKILLS ({2})" -f @($tools | Where-Object Kind -eq 'Tool').Count, @($tools | Where-Object Kind -eq 'MCP server').Count, @($tools | Where-Object Kind -eq 'Skill').Count) -ForegroundColor Cyan
+    if ($tools.Count) { $tools | Select-Object Kind, Name, Type, Authentication, Approval | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host }
+    else { Write-Host '  (none declared and none in its package)' }
+    if ($null -ne $Detail.ToolCalls) { Write-Host ('  ' + (Get-ToolCallNote $Detail)) -ForegroundColor DarkGray }
     if ($Detail.DataSources.Count) { Write-Host "`nDATA SOURCES" -ForegroundColor Cyan; $Detail.DataSources | ForEach-Object { Write-Host "  $_" } }
     if ($Detail.Capabilities.Count) { Write-Host "`nCAPABILITIES: $($Detail.Capabilities -join ', ')" -ForegroundColor Cyan }
     Write-Host "`nPERMISSIONS ($($Detail.Permissions.Count))" -ForegroundColor Cyan
-    if ($Detail.Permissions.Count) { $Detail.Permissions | Format-Table -AutoSize | Out-Host } else { Write-Host '  (none found for the agent identity or its blueprint)' }
+    if ($Detail.Permissions.Count) { $Detail.Permissions | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host } else { Write-Host '  (none found for the agent identity or its blueprint)' }
     & $section 'RISK SIGNALS' $Detail.Risk
     & $section 'IDENTITY AND OWNERSHIP' $Detail.Identity
     & $section 'USAGE' $Detail.Usage
 }
 
+# What -Deep says before it starts. The catalog service answers about one detail request a second over a long run.
+function Get-DeepReadNote {
+    param([int]$Count)
+    if ($Count -lt 100) { return '' }
+    'Reading the details of {0} agents one by one. The catalog service limits how fast this can go, so allow up to about {1} minutes. Without -Deep the inventory takes seconds.' -f $Count, [Math]::Ceiling($Count / 50)
+}
+
 # One row per agent for -Inventory: the catalog record plus the Defender columns; -Deep adds usage and sharing per agent.
 function Get-InventoryRows {
-    param([object[]]$Packages, [hashtable]$InfoTable, [switch]$Deep, [switch]$WithPermissions, [hashtable]$IndicatorMap = @{})
+    param([object[]]$Packages, [hashtable]$InfoTable, [switch]$Deep, [switch]$WithPermissions, [hashtable]$IndicatorMap = @{}, [hashtable]$LevelMap = @{}, [hashtable]$SeenIndex = @{})
     Initialize-UserCache -Ids @($Packages | ForEach-Object { $_.ownerId })
     $detailMap = if ($Deep) { Get-PackageDetailMap -Ids @($Packages | ForEach-Object { $_.id }) } else { @{} }
     $permMap = if ($WithPermissions) {
@@ -5935,6 +6953,7 @@ function Get-InventoryRows {
     foreach ($p in $Packages) {
         $info = $InfoTable[$p.id.ToLowerInvariant()]
         $owner = Get-UserInfo $p.ownerId
+        $rated = $LevelMap[([string]$p.id).ToLowerInvariant()]
         $row = [ordered]@{
             Name = $p.displayName; Id = $p.id; Kind = Get-TypeLabel $p.type; Platform = (Get-PlatformLabel $p $info)
             Publisher = $p.publisher; Status = $(if ($p.isBlocked) { 'Blocked' } else { 'Active' })
@@ -5942,17 +6961,22 @@ function Get-InventoryRows {
             Version = $p.version; Created = $(if ($p.createdDateTime) { ([datetimeoffset]$p.createdDateTime).ToString('yyyy-MM-dd') }); Modified = $(if ($p.lastModifiedDateTime) { ([datetimeoffset]$p.lastModifiedDateTime).ToString('yyyy-MM-dd') })
             Published = $info.PublishedStatus; Channels = ($info.Channels -join ', '); Model = $info.Model
             ToolCount = @(Get-ItemList $info.Tools).Count; Tools = (Get-NameText $info.Tools); McpServers = (Get-NameText $info.McpServers)
+            PackageHolds = (@(Get-PackageHolds $p) -join '; '); ToolsCalled = $(if ($SeenIndex.Count) { @(Select-AgentToolsSeen -Keys @(@(Get-PackageKeys $p) + @($info.AgentKeys)) -Index $SeenIndex | ForEach-Object { $_.Tool }) -join '; ' } else { '' })
             DataSources = ($info.DataSources -join '; '); Capabilities = ($info.Capabilities -join '; ')
-            SharedWithCount = [int]$info.SharedCount; AgentIdentity = $p.agentIdentityId
+            SharedWithCount = [int]$info.SharedCount; AgentIdentity = $p.agentIdentityId; Tags = (@($info.Tags) -join '; ')
+            RiskLevel = [string]$rated.Level; ExposureRisk = [string]$rated.Exposure; BlastRadiusRisk = [string]$rated.BlastRadius; RuntimeRisk = [string]$rated.Runtime
             RiskIndicators = [string]$IndicatorMap[([string]$p.id).ToLowerInvariant()]
         }
         if ($Deep) {
-            foreach ($c in 'AvailableTo', 'DeployedTo', 'CatalogSharedWith', 'ActiveUsers', 'Sessions', 'LastUsed') { $row[$c] = '' }
+            foreach ($c in 'AvailableTo', 'DeployedTo', 'CatalogSharedWith', 'ActiveUsers', 'Sessions', 'LastUsed', 'PackageSkills', 'PackageMcpServers') { $row[$c] = '' }
             $d = $detailMap[$p.id]
             if ($d) {
                 $row.AvailableTo = $d.availableTo; $row.DeployedTo = $d.deployedTo
                 $row.CatalogSharedWith = @(Get-ItemList $d.sharedWithUsersAndGroups).Count
                 $row.ActiveUsers = $d.activeUsers; $row.Sessions = $d.totalSessions
+                $holds = @(Get-CatalogToolContents $d)
+                $row.PackageSkills = @($holds | Where-Object { $_.Section -eq 'Skills' } | ForEach-Object { $_.Item }) -join '; '
+                $row.PackageMcpServers = @($holds | Where-Object { $_.Section -eq 'MCP servers' } | ForEach-Object { $_.Item }) -join '; '
                 $row.LastUsed = if ($d.lastUsedDateTime) { ([datetimeoffset]$d.lastUsedDateTime).ToString('yyyy-MM-dd') } else { 'never' }
             } else { $row.AvailableTo = 'error' }
         }
@@ -6147,7 +7171,7 @@ function Show-StalePreview {
     $Packages | Select-Object displayName, id,
         @{ n = $label;   e = { if ($_.StaleSince) { $_.StaleSince.ToString('yyyy-MM-dd') } else { 'never/none' } } },
         @{ n = 'idleDays'; e = { if ($_.StaleSince) { [int]([datetimeoffset]::UtcNow - $_.StaleSince).TotalDays } else { $null } } },
-        isBlocked |
+        isBlocked | ConvertTo-ConsoleSafe |
         Format-Table -AutoSize | Out-Host
 }
 
@@ -6273,7 +7297,7 @@ function Show-RiskyPreview {
         @{ n = 'why'; e = { $_.RiskReasons } },
         @{ n = 'categories'; e = { $_.RiskCategories } },
         @{ n = 'lastSignal'; e = { if ($_.RiskLastAlert) { $_.RiskLastAlert.ToString('yyyy-MM-dd') } else { '-' } } },
-        isBlocked, id |
+        isBlocked, id | ConvertTo-ConsoleSafe |
         Format-Table -AutoSize -Wrap | Out-Host
 }
 
@@ -6284,10 +7308,16 @@ function Test-Proceed {
     $PSCmdlet.ShouldProcess($Target, $Verb)
 }
 
-# Ask once before a batch write. -Force and -WhatIf skip the prompt; a picker selection counts as consent.
+# Ask once before a batch write. -Force and -WhatIf skip the prompt; a picker selection counts as consent. -Force does not skip it
+# for an undo from a log the tool did not record, and where nobody can answer, such an undo changes nothing.
 function Confirm-Batch {
     param([int]$Count, [string]$Action, [switch]$Implied)
-    if ($Implied -or $Force -or $WhatIfPreference) { return $true }
+    if ($Implied -or $WhatIfPreference) { return $true }
+    if ($Force -and -not $script:UnrecordedLog) { return $true }
+    if ($script:UnrecordedLog -and -not (Test-SignInPromptPossible)) {
+        Write-Warning ("Not changed: the log was not recorded by this tool, so a person must confirm each change it makes. Run -Undo in a terminal.")
+        return $false
+    }
     (Read-Host ("Proceed to {0} {1} package(s)? [y/N]" -f $Action, $Count)) -match '^(y|yes)$'
 }
 
@@ -6708,7 +7738,7 @@ function Select-McpUndoItems {
     $items = @($Items | Where-Object { $_ })
     if ($items.Count -eq 0) { return }
     $subjects = @($items | ForEach-Object { [string]$_.IdentityId } | Get-Distinct)
-    $res = Invoke-GraphBatch -Version beta -Requests @($subjects | ForEach-Object { @{ id = $_; method = 'GET'; url = "/servicePrincipals/$_`?`$select=id" } }) -Activity 'Checking the agents in the log'
+    $res = Invoke-GraphBatch -Version beta -Requests @($subjects | ForEach-Object { @{ id = $_; method = 'GET'; url = "/servicePrincipals/$_`?`$select=id,displayName" } }) -Activity 'Checking the agents in the log'
     $agentUsers = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($list in @((Get-AgentUserIdsByIdentity).Values)) { foreach ($u in @($list)) { [void]$agentUsers.Add([string]$u) } }
     $servers = @{}
@@ -6723,9 +7753,43 @@ function Select-McpUndoItems {
                elseif (@($it.AgentUserIds | Where-Object { -not $agentUsers.Contains([string]$_) }).Count) { 'a user in it is not an agent user' }
                elseif (-not $servers[[string]$it.ResourceAppId]) { 'the resource is not an MCP server' }
         if ($why) { Write-Warning ("Undo leaves out {0} / {1}: {2}." -f $it.Agent, $it.Server, $why); continue }
+        $it | Add-Member -NotePropertyName IdentityName -NotePropertyValue ([string]$r.Body.displayName) -Force
         $it
     }
 }
+# Text from the tenant shown in the terminal, without the characters a terminal acts on: escape sequences and other control
+# characters (which can move the cursor, rewrite lines already shown or set the clipboard) and the marks that reverse the
+# direction of text. A name built from them could otherwise hide or change rows of the table shown before a change. Each one
+# shows as a question mark; line breaks and tabs stay.
+$script:ConsoleUnsafePattern = '[\x00-\x08\x0B-\x1F\x7F-\x9F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]'
+function Get-ConsoleSafeText {
+    param([AllowNull()][string]$Text)
+    if (-not $Text) { return $Text }
+    $Text.Replace("`r`n", "`n") -replace $script:ConsoleUnsafePattern, '?'
+}
+
+# Rows ready for the terminal: a copy of each row with its text, and the text in its lists, made safe. Other values stay as they are.
+function ConvertTo-ConsoleSafe {
+    param([Parameter(ValueFromPipeline)][AllowNull()][object]$InputObject)
+    process {
+        if ($null -eq $InputObject) { return }
+        if ($InputObject -is [string]) { return (Get-ConsoleSafeText $InputObject) }
+        if ($InputObject -is [ValueType]) { return $InputObject }
+        $isMap = $InputObject -is [System.Collections.IDictionary]
+        $copy = [ordered]@{}
+        $source = if ($isMap) { $InputObject.GetEnumerator() | ForEach-Object { [pscustomobject]@{ Name = $_.Key; Value = $_.Value } } }
+                  else { $InputObject.PSObject.Properties | Where-Object { $_.MemberType -match 'Property' } }
+        foreach ($p in $source) {
+            $v = $p.Value
+            $copy[$(if ($p.Name -is [string]) { Get-ConsoleSafeText $p.Name } else { $p.Name })] =
+                if ($v -is [string]) { Get-ConsoleSafeText $v }
+                elseif ($v -is [System.Collections.IEnumerable] -and $v -isnot [System.Collections.IDictionary]) { @($v | ForEach-Object { if ($_ -is [string]) { Get-ConsoleSafeText $_ } else { $_ } }) }
+                else { $v }
+        }
+        if ($isMap) { $copy } else { [pscustomobject]$copy }
+    }
+}
+
 # A cell Excel would read as a formula (it starts with = + - @, a tab or a carriage return) gets a leading apostrophe, so names
 # and titles that come from the tenant cannot run as formulas when an export is opened. Plain negative numbers are left alone.
 function Protect-CsvCell {
@@ -6757,6 +7821,34 @@ function Export-Rows {
 # Save the per-agent results (and the state each agent had before the run) as CSV or JSON. A run that writes the same file
 # more than once adds to it, so every change the run made stays undoable from one log.
 $script:LogsWritten = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+
+# A log is a plain file, and -Undo writes what it says. The tool records the SHA-256 hash of every log it writes, in a file under
+# the Windows account's own application data, so -Undo can tell a log as the tool wrote it from one written elsewhere or changed
+# since. The rows of any log are checked against the tenant; an unrecorded log is also confirmed table by table, even with -Force.
+$script:WrittenLogIndex = Join-Path (Split-Path -Parent $script:UpdateCheckFile) 'written-logs.json'
+$script:UnrecordedLog = $false
+function Get-FileSha256 {
+    param([string]$Path)
+    (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+function Get-WrittenLogHashes {
+    if (-not (Test-Path -LiteralPath $script:WrittenLogIndex)) { return @() }
+    try { @(Get-Content -Raw -LiteralPath $script:WrittenLogIndex | ConvertFrom-Json | ForEach-Object { [string]$_ } | Where-Object { $_ -match '^[0-9a-f]{64}$' }) }
+    catch { Write-Verbose $_.Exception.Message; @() }
+}
+function Add-WrittenLog {
+    param([string]$Path)
+    try {
+        $hash = Get-FileSha256 $Path
+        $keep = @(@(Get-WrittenLogHashes | Where-Object { $_ -ne $hash }) + $hash | Select-Object -Last 2000)
+        $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $script:WrittenLogIndex)
+        ConvertTo-Json -InputObject $keep | Set-Content -LiteralPath $script:WrittenLogIndex -Encoding utf8
+    } catch { Write-Warning ("The log was saved, but not recorded as written by the tool, so -Undo will ask before each change it makes from it: {0}" -f $_.Exception.Message) }
+}
+function Test-WrittenLog {
+    param([string]$Path)
+    (Get-WrittenLogHashes) -contains (Get-FileSha256 $Path)
+}
 function Export-ActionLog {
     param([object[]]$Records)
     if (-not $OutFile -or $Records.Count -eq 0) { return }
@@ -6769,6 +7861,7 @@ function Export-ActionLog {
     }
     Export-Rows -Rows $all -Path $path -Depth 3 -AsArray
     [void]$script:LogsWritten.Add($path)
+    Add-WrittenLog -Path $path
     Write-Host "Result log: $OutFile" -ForegroundColor Cyan
 }
 
@@ -6811,6 +7904,150 @@ function Confirm-AgentIdentityState {
     }
 }
 
+# ---------------------------------------------------------------------------------------------
+# Emails to the people behind an agent (-Notify): its owner, and the owners and sponsors of its Entra identity. Sent from the
+# signed-in administrator's mailbox after the change, and only when asked for: the owner of an agent that was blocked because it
+# may be compromised is not always the right person to tell.
+# ---------------------------------------------------------------------------------------------
+
+# One line of text for an email. Agent and person names come from the tenant, so a line break in one must not add lines of its own.
+function Get-MailLine {
+    param([AllowNull()][string]$Text, [int]$Max = 120)
+    $line = ((Get-ConsoleSafeText $Text) -replace '\s+', ' ').Trim()
+    if ($line.Length -gt $Max) { $line.Substring(0, $Max - 3) + '...' } else { $line }
+}
+
+# Who to email about these agents: one entry per person with that person's agents, so nobody gets one email per agent. An agent
+# nobody can be emailed about is listed with the reason.
+function Get-NotifyPlan {
+    param([object[]]$Packages)
+    $targets = @($Packages | Where-Object { $_ })
+    $identities = @($targets | ForEach-Object { $_.agentIdentityId } | Where-Object { $_ })
+    Initialize-UserCache -Ids @($targets | ForEach-Object { $_.ownerId })
+    Initialize-IdentitySponsorCache -AgentIdentityIds $identities
+    Initialize-IdentityOwnerCache -AgentIdentityIds $identities
+    $people = [ordered]@{}; $nobody = [System.Collections.Generic.List[object]]::new()
+    foreach ($p in $targets) {
+        $identity = [string]$p.agentIdentityId
+        $sponsors = @(if ($identity) { $script:IdentitySponsorCache[$identity] })
+        $links = @(
+            [pscustomobject]@{ Role = 'owner'; User = (Get-UserInfo $p.ownerId) }
+            foreach ($u in @(Get-IdentityOwners $identity)) { [pscustomobject]@{ Role = 'owner'; User = $u } }
+            foreach ($s in $sponsors) { if ($s.Kind -eq 'user') { [pscustomobject]@{ Role = 'sponsor'; User = (Get-UserInfo $s.Id) } } }
+        )
+        $why = @(
+            if (@($sponsors | Where-Object { $_.Kind -eq 'group' }).Count) { 'its sponsor is a group' }
+            if ($identity -and -not $script:IdentitySponsorCache.ContainsKey($identity)) { 'its sponsors could not be read' }
+        )
+        $told = $false
+        foreach ($l in $links) {
+            $u = $l.User
+            if (-not $u.Exists -or $u.IsAgent) { continue }
+            if (-not $u.Enabled) { $why += "$($u.Upn) is disabled"; continue }
+            if (-not $u.Mail) { $why += "$($u.Upn) has no email address"; continue }
+            $key = $u.Mail.ToLowerInvariant()
+            if (-not $people.Contains($key)) { $people[$key] = [pscustomobject]@{ Name = [string]$u.Name; Email = [string]$u.Mail; Agents = [System.Collections.Generic.List[object]]::new() } }
+            $entry = $people[$key].Agents | Where-Object { $_.Id -eq $p.id } | Select-Object -First 1
+            if (-not $entry) { $people[$key].Agents.Add([pscustomobject]@{ Id = [string]$p.id; Name = [string]$p.displayName; Platform = (Get-PlatformLabel $p $null); Role = $l.Role }) }
+            elseif (($entry.Role -split ' and ') -notcontains $l.Role) { $entry.Role += " and $($l.Role)" }
+            $told = $true
+        }
+        if (-not $told) { $nobody.Add([pscustomobject]@{ Id = [string]$p.id; Agent = [string]$p.displayName; Why = $(if ($why.Count) { @($why | Get-Distinct) -join '; ' } else { 'no owner or sponsor' }) }) }
+    }
+    [pscustomobject]@{ People = @($people.Values); Nobody = $nobody.ToArray() }
+}
+
+# The plan in a sentence or two, for the console.
+function Format-NotifyPlan {
+    param([object]$Plan)
+    $n = @($Plan.People).Count; $none = @($Plan.Nobody).Count
+    $names = @($Plan.People | Select-Object -First 5 | ForEach-Object { Get-MailLine $(if ($_.Name) { $_.Name } else { $_.Email }) 60 }) -join ', '
+    $text = if (-not $n) { 'Nobody can be emailed: no owner or sponsor with an email address.' }
+            else { '{0} will get an email: {1}{2}.' -f $(if ($n -eq 1) { '1 person' } else { "$n people" }), $names, $(if ($n -gt 5) { " and $($n - 5) more" }) }
+    if ($n -and $none) { $text += ' {0} nobody to email.' -f $(if ($none -eq 1) { '1 agent has' } else { "$none agents have" }) }
+    $text
+}
+
+# With -Notify, who would be emailed, shown with the targets before the confirmation.
+function Show-NotifyPreview {
+    param([object[]]$Packages, [string]$Action)
+    if (-not $Notify -or @($Packages).Count -eq 0) { return }
+    $plan = Get-NotifyPlan -Packages $Packages
+    Write-Host ("{0} person(s) will get an email after the {1}:" -f @($plan.People).Count, $Action) -ForegroundColor Cyan
+    $plan.People | Select-Object @{ n = 'person'; e = { $_.Name } }, @{ n = 'email'; e = { $_.Email } }, @{ n = 'agents'; e = { @($_.Agents | ForEach-Object { "$($_.Name) ($($_.Role))" }) -join '; ' } } |
+        ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
+    if ($plan.Nobody.Count) {
+        Write-Host ("Nobody can be emailed about {0} agent(s):" -f $plan.Nobody.Count) -ForegroundColor Yellow
+        $plan.Nobody | Select-Object @{ n = 'agent'; e = { $_.Agent } }, @{ n = 'why'; e = { $_.Why } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
+    }
+}
+
+# The email to one person, as plain text so that nothing in a name can act as markup.
+function New-NoticeMail {
+    param([object]$Person, [object[]]$Agents, [ValidateSet('block', 'unblock')][string]$Action, [string]$Reason, [string]$Contact)
+    $many = @($Agents).Count -gt 1
+    $lines = @(
+        "Hello $(Get-MailLine $(if ($Person.Name) { $Person.Name } else { $Person.Email })),"
+        ''
+        "An administrator $($Action)ed $(if ($many) { 'these agents' } else { 'this agent' }):"
+        ''
+        foreach ($a in $Agents) { '- "{0}" ({1}). You are its {2}.{3}' -f (Get-MailLine $a.Name), $a.Platform, $a.Role, $(if ($a.IdentityDisabled) { ' Its Microsoft Entra identity is disabled too.' }) }
+        ''
+        if ($Reason) { "Reason: $(Get-MailLine $Reason 500)"; '' }
+        if ($Action -eq 'block') { 'While an agent is blocked, people cannot use it in Microsoft 365 Copilot and the other Microsoft 365 apps it was available in. It was not deleted, and an administrator can unblock it.' }
+        else { 'People who could use it before the block can use it again.' }
+        ''
+        if ($Contact) { "Questions? Contact $(Get-MailLine $Contact 200)." } else { 'Questions? Reply to this email.' }
+    )
+    $message = @{
+        subject = if ($many) { "$(@($Agents).Count) AI agents were $($Action)ed" } else { "AI agent $($Action)ed: $(Get-MailLine $Agents[0].Name)" }
+        body = @{ contentType = 'Text'; content = $lines -join "`r`n" }
+        toRecipients = @(@{ emailAddress = @{ address = $Person.Email } })
+    }
+    if ($Contact -match '^[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+$') { $message['replyTo'] = @(@{ emailAddress = @{ address = $Contact } }) }
+    @{ message = $message }
+}
+
+# Email the owners and sponsors of the agents a run changed, and note on each record who was told. The change is already made, so a
+# failure here is reported and never thrown.
+function Send-AgentNotice {
+    param([object[]]$Packages, [object[]]$Records, [string]$Action)
+    $script:NotifySummary = ''
+    $recordOf = @{}; foreach ($r in $Records) { if ($r.Result -in 'Done', 'WhatIf') { $recordOf[[string]$r.Id] = $r } }
+    if ($recordOf.Count -eq 0) { return }
+    try { $plan = Get-NotifyPlan -Packages @($Packages | Where-Object { $recordOf.ContainsKey([string]$_.id) }) }
+    catch {
+        $script:NotifySummary = 'Nobody was emailed: the owners and sponsors could not be read.'
+        foreach ($r in $recordOf.Values) { $r.Notified = 'Failed: owners and sponsors could not be read' }
+        Write-Warning ("{0} {1}" -f $script:NotifySummary, $_.Exception.Message); return
+    }
+    foreach ($x in $plan.Nobody) { $recordOf[$x.Id].Notified = "Nobody: $($x.Why)" }
+    $sent = 0; $failed = 0; $refused = $false
+    foreach ($person in $plan.People) {
+        $mark = ''
+        if ($refused) { $failed++; $mark = ' (failed)' }
+        elseif (-not (Test-Proceed ("{0}, about {1} agent(s)" -f $person.Email, $person.Agents.Count) 'Send an email')) { $mark = ' (preview)' }
+        else {
+            $agents = @($person.Agents | Select-Object *, @{ n = 'IdentityDisabled'; e = { [string]$recordOf[$_.Id].Identity -like 'Disabled*' } })
+            $mail = New-NoticeMail -Person $person -Agents $agents -Action $Action -Reason $NotifyReason -Contact $NotifyContact
+            try {
+                # Sent once: a request that failed after the service accepted it would otherwise send the email twice.
+                Invoke-Graph -Method POST -Uri 'https://graph.microsoft.com/v1.0/me/sendMail' -Body ($mail | ConvertTo-Json -Depth 6) -ContentType 'application/json' -Once | Out-Null
+                Write-Host ("  EMAIL {0}, about {1} agent(s)" -f $person.Email, $person.Agents.Count) -ForegroundColor Green; $sent++
+            } catch {
+                $message = $_.Exception.Message; $failed++; $mark = ' (failed)'
+                if ($message -match 'MailboxNotEnabled|MailboxNotFound') { $refused = $true; $message += ' (the signed-in account needs an Exchange Online mailbox)' }
+                elseif ($message -match 'Forbidden|AccessDenied|Unauthorized') { $refused = $true; $message += ' (this needs the Mail.Send permission)' }
+                Write-Host ("  EMAIL FAILED {0} -> {1}" -f $person.Email, $message) -ForegroundColor Red
+            }
+        }
+        foreach ($a in $person.Agents) { $r = $recordOf[$a.Id]; $r.Notified = @(@($r.Notified) + "$($person.Email)$mark" | Where-Object { $_ }) -join '; ' }
+    }
+    if ($sent + $failed -eq 0 -and $plan.People.Count) { return }   # -WhatIf
+    $script:NotifySummary = '{0} emailed{1}{2}.' -f $(if ($sent -eq 1) { '1 person' } else { "$sent people" }), $(if ($failed) { ", $failed email(s) failed" }), $(if ($plan.Nobody.Count) { ", nobody to email about $($plan.Nobody.Count) agent(s)" })
+    Write-Host $script:NotifySummary -ForegroundColor Cyan
+}
+
 # Apply block/unblock to each package; skip ones already in the target state, keep going on
 # error, then summarize. Honours -WhatIf and records the outcome per package. With
 # -DisableIdentity the agent's Entra identity is disabled on block and re-enabled on unblock.
@@ -6831,7 +8068,7 @@ function Invoke-PackageAction {
         }
         $rec = [ordered]@{
             Timestamp = (Get-LogTimestamp); Operator = $who; Action = $Action
-            Id = $p.id; DisplayName = $p.displayName; WasBlocked = $p.isBlocked; Result = ''; Identity = ''; Error = ''
+            Id = $p.id; DisplayName = $p.displayName; WasBlocked = $p.isBlocked; Result = ''; Identity = ''; Notified = ''; Error = ''
         }
         if ($null -ne $p.isBlocked -and [bool]$p.isBlocked -eq $want) {
             Write-Host ("  SKIP {0}  ({1}) already {2}ed" -f $p.displayName, $p.id, $Action) -ForegroundColor DarkGray
@@ -6843,7 +8080,7 @@ function Invoke-PackageAction {
             if ($pace -gt 0) { Wait-Responsive $pace }
             $hitsBefore = Get-ThrottleHits
             try {
-                Invoke-Graph -Method POST -Uri "$BaseBeta/$($p.id)/$Action" | Out-Null
+                Invoke-Graph -Method POST -Uri (Get-PackageUri -Id $p.id -Root $BaseBeta -Action $Action) | Out-Null
                 Write-Host ("  OK   {0}  ({1})" -f $p.displayName, $p.id) -ForegroundColor Green
                 $rec.Result = 'Done'; $ok++
             } catch {
@@ -6861,7 +8098,9 @@ function Invoke-PackageAction {
         foreach ($r in ($log | Where-Object { $_.Identity })) { Write-Host ("  identity {0}: {1}" -f $r.Identity.ToLowerInvariant(), $r.DisplayName) -ForegroundColor DarkGreen }
     }
     Write-Host ("Done: {0} {1}ed, {2} skipped, {3} failed." -f $ok, $Action, $skip, $fail) -ForegroundColor Cyan
-    Export-ActionLog -Records $log
+    # The log is what -Undo needs, so it is written even when the emails are interrupted.
+    try { if ($Notify) { Send-AgentNotice -Packages $Packages -Records $log -Action $Action } }
+    finally { Export-ActionLog -Records $log }
     if ($PassThru) { $log }
 }
 
@@ -6881,7 +8120,7 @@ function Add-PackageUsage {
 function Show-ImpactPreview {
     param([object[]]$Packages)
     Add-PackageUsage $Packages
-    $Packages | Select-Object displayName, id, isBlocked, ActiveUsers, Sessions, LastUsed | Format-Table -AutoSize | Out-Host
+    $Packages | Select-Object displayName, id, isBlocked, ActiveUsers, Sessions, LastUsed | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
 }
 
 # Blocked agents that have stayed blocked at least MinDays days. The block date comes from this
@@ -6934,107 +8173,546 @@ function Get-DeleteCandidates {
 # ---------------------------------------------------------------------------------------------
 # Graphical console (-Gui): WPF window over the same catalog, stale, risky, block and unblock logic.
 # ---------------------------------------------------------------------------------------------
-$GuiXaml = @'
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Agent 365 Bulk Actions" Width="1500" Height="880" MinWidth="1320" MinHeight="620"
-        WindowStartupLocation="CenterScreen" Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13"
-        UseLayoutRounding="True" SnapsToDevicePixels="True">
-  <Window.Resources>
-    <SolidColorBrush x:Key="Ink" Color="#1F2937"/>
-    <SolidColorBrush x:Key="Muted" Color="#6B7280"/>
-    <SolidColorBrush x:Key="Line" Color="#E5E7EB"/>
+# The console's colours, light and dark. Windows refer to them by name with DynamicResource, and all windows share one set of
+# brushes, so changing the set recolours whatever is open at once.
+$script:ThemePalette = @{
+    Light = [ordered]@{
+        Canvas = '#F4F6F9'; Card = '#FFFFFF'; SurfaceAlt = '#F8FAFC'; Hover = '#F1F4F8'; RowHover = '#F5F8FC'; GridLine = '#EDF0F4'
+        Line = '#E2E6EC'; LineStrong = '#C8D0DA'; LineHover = '#9AA5B4'; Ink = '#1B2430'; Muted = '#5C6675'; Subtle = '#8A93A0'
+        DisabledText = '#A3ABB6'; DisabledFill = '#F3F5F8'; SegFill = '#E9EDF2'; SegOn = '#FFFFFF'
+        Accent = '#0F6CBD'; AccentDark = '#0C5A9E'; AccentSoft = '#EAF2FB'; AccentLine = '#B9D4F0'; AccentFill = '#0F6CBD'
+        Danger = '#C42B1C'; DangerText = '#A4262C'; DangerSoft = '#FDECEA'; DangerFill = '#C42B1C'
+        SuccessText = '#0B6A0B'; SuccessSoft = '#E3F3E6'; SuccessFill = '#107C41'
+        Warning = '#B45309'; WarningSoft = '#FFF4E0'; WarningLine = '#F2C894'
+        OnFill = '#FFFFFF'; Shade = '#0B1B33'; Thumb = '#C3CAD4'; ThumbDrag = '#7D8896'
+    }
+    Dark = [ordered]@{
+        Canvas = '#17181B'; Card = '#232529'; SurfaceAlt = '#2A2D32'; Hover = '#2D3036'; RowHover = '#2B3038'; GridLine = '#2E3136'
+        Line = '#34373D'; LineStrong = '#4A4F57'; LineHover = '#6B727C'; Ink = '#E6E8EB'; Muted = '#9AA1AB'; Subtle = '#868D97'
+        DisabledText = '#6B727C'; DisabledFill = '#2A2D32'; SegFill = '#17181B'; SegOn = '#34383F'
+        Accent = '#62ABF5'; AccentDark = '#8CC4FA'; AccentSoft = '#1B3550'; AccentLine = '#2F5A85'; AccentFill = '#1A6FC0'
+        Danger = '#FF9A8F'; DangerText = '#FF9A8F'; DangerSoft = '#4A2222'; DangerFill = '#C42B1C'
+        SuccessText = '#7FD07A'; SuccessSoft = '#1D3820'; SuccessFill = '#107C41'
+        Warning = '#F7C873'; WarningSoft = '#43371C'; WarningLine = '#6B5A2A'
+        OnFill = '#FFFFFF'; Shade = '#FFFFFF'; Thumb = '#4A4F57'; ThumbDrag = '#868D97'
+    }
+}
+$script:Theme = 'Light'
+$script:ThemeChoice = 'System'
+$script:ThemeBrushes = $null
+$script:SettingsFile = Join-Path (Split-Path -Parent $script:UpdateCheckFile) 'settings.json'
 
+# The console's own settings. A file that cannot be read counts as no settings.
+function Get-ConsoleSetting {
+    param([string]$Path = $script:SettingsFile)
+    if (Test-Path -LiteralPath $Path) {
+        try { $saved = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json -AsHashtable; if ($saved -is [Collections.IDictionary]) { return $saved } } catch { Write-Verbose $_.Exception.Message }
+    }
+    @{}
+}
+
+function Set-ConsoleSetting {
+    param([string]$Name, [string]$Value, [string]$Path = $script:SettingsFile)
+    $settings = Get-ConsoleSetting -Path $Path
+    $settings[$Name] = $Value
+    $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) -ErrorAction Stop
+    $settings | ConvertTo-Json | Set-Content -LiteralPath $Path -Encoding utf8 -ErrorAction Stop
+}
+
+# The theme to open in: the one chosen in the console, otherwise the Windows app setting.
+function Resolve-ConsoleTheme {
+    param([string]$Preference = (Get-ConsoleSetting)['Theme'])
+    foreach ($name in 'Light', 'Dark') { if ($Preference -eq $name) { return $name } }
+    try {
+        if ((Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name 'AppsUseLightTheme' -ErrorAction Stop) -eq 0) { return 'Dark' }
+    } catch { Write-Verbose $_.Exception.Message }
+    'Light'
+}
+
+# Fill the shared set of brushes with a theme. Between BeginInit and EndInit nothing is redrawn, so open windows change once.
+function Set-ConsoleTheme {
+    param([ValidateSet('Light', 'Dark')][string]$Theme)
+    $script:Theme = $Theme
+    if (-not $script:ThemeBrushes) { $script:ThemeBrushes = New-Object Windows.ResourceDictionary }
+    $colors = $script:ThemePalette[$Theme]
+    $script:ThemeBrushes.BeginInit()
+    try {
+        $script:ThemeBrushes.Clear()
+        foreach ($name in $colors.Keys) {
+            # Not New-Object: it wraps what it returns, and WPF then refuses the brush.
+            $brush = [Windows.Media.SolidColorBrush]::new([Windows.Media.ColorConverter]::ConvertFromString($colors[$name])); $brush.Freeze()
+            $script:ThemeBrushes[$name] = $brush
+        }
+        # What a control draws in the Windows colours unless a style says otherwise, such as text in a plain table. Both themes set
+        # them: a colour that is only taken away is not redrawn.
+        foreach ($pair in ('Window', 'Card'), ('WindowText', 'Ink'), ('Control', 'SurfaceAlt'), ('ControlText', 'Ink'), ('GrayText', 'DisabledText'),
+                          ('InactiveSelectionHighlight', 'AccentSoft'), ('InactiveSelectionHighlightText', 'Ink')) {
+            $brush = if ($Theme -eq 'Dark') { $script:ThemeBrushes[$pair[1]] } else { [Windows.SystemColors]::"$($pair[0])Brush" }
+            $script:ThemeBrushes[[Windows.SystemColors]::"$($pair[0])BrushKey"] = $brush
+        }
+    } finally { $script:ThemeBrushes.EndInit() }
+    if ($script:w) { Set-TitleBarTheme $script:w }
+}
+
+# Windows draws the title bar, so it is told which one to draw. A version of Windows that does not know the setting ignores it.
+function Set-TitleBarTheme {
+    param([System.Windows.Window]$Window)
+    try {
+        $handle = (New-Object Windows.Interop.WindowInteropHelper $Window).Handle
+        if ($handle -ne [IntPtr]::Zero) { [ConsoleTitleBar]::SetDark($handle, $script:Theme -eq 'Dark') }
+    } catch { Write-Verbose $_.Exception.Message }
+}
+
+# What the console was last told to use: Light, Dark, or System, which is whatever Windows uses for apps.
+function Get-ThemeChoice {
+    $saved = (Get-ConsoleSetting)['Theme']
+    foreach ($name in 'Light', 'Dark') { if ($saved -eq $name) { return $name } }
+    'System'
+}
+
+# Use a theme from now on. Everything on screen stays as it is, and the choice is kept for the next time.
+function Select-ConsoleTheme {
+    param([ValidateSet('Light', 'Dark', 'System')][string]$Choice)
+    $script:ThemeChoice = $Choice
+    Set-ConsoleTheme (Resolve-ConsoleTheme -Preference $Choice)
+    Update-ThemeButton
+    try { Set-ConsoleSetting -Name 'Theme' -Value $Choice } catch { $script:ui.Status.Text = "The theme changed, but the choice could not be saved: $($_.Exception.Message)" }
+}
+
+# While the choice is System, a change made in Windows is picked up when the console is next in front.
+function Sync-SystemTheme {
+    if ($script:ThemeChoice -ne 'System') { return }
+    $now = Resolve-ConsoleTheme -Preference 'System'
+    if ($now -ne $script:Theme) { Set-ConsoleTheme $now; Update-ThemeButton }
+}
+
+# The menu of the theme button, with a tick at the choice in use.
+function New-ThemeMenu {
+    param([object]$Button)
+    $menu = [Windows.Controls.ContextMenu]::new()
+    foreach ($choice in 'Light', 'Dark', 'System') {
+        $label = switch ($choice) { 'Light' { 'Light' } 'Dark' { 'Dark' } default { 'Use Windows setting' } }
+        $tick = [Windows.Controls.TextBlock]::new(); $tick.Width = 24; $tick.FontFamily = $Button.FindResource('Icons'); $tick.VerticalAlignment = 'Center'
+        if ($choice -eq $script:ThemeChoice) { $tick.Text = [string][char]0xE73E }
+        $text = [Windows.Controls.TextBlock]::new(); $text.Text = $label
+        $line = [Windows.Controls.StackPanel]::new(); $line.Orientation = 'Horizontal'
+        [void]$line.Children.Add($tick); [void]$line.Children.Add($text)
+        $item = [Windows.Controls.MenuItem]::new(); $item.Header = $line; $item.Tag = $choice
+        [Windows.Automation.AutomationProperties]::SetName($item, $label)
+        $item.Add_Click({ param($s, $e) Select-ConsoleTheme ([string]$s.Tag) })
+        [void]$menu.Items.Add($item)
+    }
+    $menu.PlacementTarget = $Button; $menu.Placement = 'Bottom'
+    $menu
+}
+
+# The button shows the theme in use: a moon in dark, a sun in light.
+function Update-ThemeButton {
+    $script:ui.ThemeIcon.Text = [string][char]$(if ($script:Theme -eq 'Dark') { 0xE708 } else { 0xE706 })
+}
+
+# The look of every window: controls and the page layout. New-XamlWindow adds it to each window's resources, so the
+# console, its pages and its dialogs share one style.
+$ThemeXaml = @'
+    <FontFamily x:Key="Icons">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
+    <DropShadowEffect x:Key="Shadow" BlurRadius="18" ShadowDepth="3" Direction="270" Opacity="0.12" Color="#0B1B33"/>
+
+    <!-- buttons: Btn (secondary), BtnAccent, BtnGood, BtnDanger, BtnSubtle (command bar), BtnLink -->
     <Style x:Key="Btn" TargetType="Button">
-      <Setter Property="Foreground" Value="{StaticResource Ink}"/>
-      <Setter Property="Background" Value="White"/>
-      <Setter Property="BorderBrush" Value="#D1D5DB"/>
+      <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+      <Setter Property="Background" Value="{DynamicResource Card}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource LineStrong}"/>
       <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Padding" Value="16,8"/>
+      <Setter Property="Padding" Value="14,6"/>
+      <Setter Property="MinHeight" Value="32"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="ToolTipService.ShowOnDisabled" Value="True"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-                    BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6" Padding="{TemplateBinding Padding}">
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            </Border>
+            <Grid>
+              <Border x:Name="bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6"/>
+              <Border x:Name="shade" Background="{DynamicResource Shade}" Opacity="0" CornerRadius="6"/>
+              <Border x:Name="ring" BorderBrush="{DynamicResource Accent}" BorderThickness="2" CornerRadius="8" Margin="-3" Visibility="Collapsed"/>
+              <ContentPresenter x:Name="cp" Margin="{TemplateBinding Padding}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+            </Grid>
             <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Opacity" Value="0.88"/></Trigger>
-              <Trigger Property="IsPressed" Value="True"><Setter TargetName="bd" Property="Opacity" Value="0.72"/></Trigger>
-              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="bd" Property="Opacity" Value="0.4"/></Trigger>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="shade" Property="Opacity" Value="0.05"/></Trigger>
+              <Trigger Property="IsPressed" Value="True"><Setter TargetName="shade" Property="Opacity" Value="0.12"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="ring" Property="Visibility" Value="Visible"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="cp" Property="Opacity" Value="0.42"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+        <Trigger Property="IsEnabled" Value="False">
+          <Setter Property="Background" Value="{DynamicResource DisabledFill}"/><Setter Property="BorderBrush" Value="{DynamicResource Line}"/><Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style TargetType="Button" BasedOn="{StaticResource Btn}"/>
+    <Style x:Key="BtnAccent" TargetType="Button" BasedOn="{StaticResource Btn}">
+      <Setter Property="Background" Value="{DynamicResource AccentFill}"/><Setter Property="BorderBrush" Value="{DynamicResource AccentFill}"/><Setter Property="Foreground" Value="{DynamicResource OnFill}"/>
+    </Style>
+    <Style x:Key="BtnDanger" TargetType="Button" BasedOn="{StaticResource Btn}">
+      <Setter Property="Background" Value="{DynamicResource DangerFill}"/><Setter Property="BorderBrush" Value="{DynamicResource DangerFill}"/><Setter Property="Foreground" Value="{DynamicResource OnFill}"/>
+    </Style>
+    <Style x:Key="BtnGood" TargetType="Button" BasedOn="{StaticResource Btn}">
+      <Setter Property="Background" Value="{DynamicResource SuccessFill}"/><Setter Property="BorderBrush" Value="{DynamicResource SuccessFill}"/><Setter Property="Foreground" Value="{DynamicResource OnFill}"/>
+    </Style>
+    <Style x:Key="BtnSubtle" TargetType="Button" BasedOn="{StaticResource Btn}">
+      <Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="Transparent"/><Setter Property="Padding" Value="8,6"/><Setter Property="FontWeight" Value="Normal"/>
+      <Style.Triggers>
+        <Trigger Property="IsEnabled" Value="False"><Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="Transparent"/></Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style x:Key="BtnSubtleGood" TargetType="Button" BasedOn="{StaticResource BtnSubtle}"><Setter Property="Foreground" Value="{DynamicResource SuccessText}"/></Style>
+    <Style x:Key="BtnSubtleDanger" TargetType="Button" BasedOn="{StaticResource BtnSubtle}"><Setter Property="Foreground" Value="{DynamicResource DangerText}"/></Style>
+    <Style x:Key="BtnLink" TargetType="Button">
+      <Setter Property="Foreground" Value="{DynamicResource Accent}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Background" Value="Transparent"/>
+      <Setter Property="VerticalAlignment" Value="Center"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <TextBlock x:Name="t" Text="{TemplateBinding Content}" Foreground="{TemplateBinding Foreground}" Padding="4,2"/>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="t" Property="TextDecorations" Value="Underline"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="t" Property="TextDecorations" Value="Underline"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="t" Property="Foreground" Value="{DynamicResource DisabledText}"/></Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
-    <Style x:Key="BtnDanger" TargetType="Button" BasedOn="{StaticResource Btn}">
-      <Setter Property="Background" Value="#C42B1C"/><Setter Property="BorderBrush" Value="#C42B1C"/><Setter Property="Foreground" Value="White"/>
+    <!-- an icon in front of a button's text: <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource BtnIcon}" Text="..."/><TextBlock Text="..."/></StackPanel> -->
+    <Style x:Key="BtnIcon" TargetType="TextBlock">
+      <Setter Property="FontFamily" Value="{StaticResource Icons}"/><Setter Property="FontSize" Value="14"/><Setter Property="FontWeight" Value="Normal"/>
+      <Setter Property="Margin" Value="0,0,6,0"/><Setter Property="VerticalAlignment" Value="Center"/>
     </Style>
-    <Style x:Key="BtnGood" TargetType="Button" BasedOn="{StaticResource Btn}">
-      <Setter Property="Background" Value="#107C41"/><Setter Property="BorderBrush" Value="#107C41"/><Setter Property="Foreground" Value="White"/>
-    </Style>
-    <Style x:Key="BtnAccent" TargetType="Button" BasedOn="{StaticResource Btn}">
-      <Setter Property="Background" Value="#0F6CBD"/><Setter Property="BorderBrush" Value="#0F6CBD"/><Setter Property="Foreground" Value="White"/>
-    </Style>
-    <Style x:Key="BtnLink" TargetType="Button">
-      <Setter Property="Foreground" Value="#0F6CBD"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Background" Value="Transparent"/>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="Button">
-            <TextBlock x:Name="t" Text="{TemplateBinding Content}" Foreground="{TemplateBinding Foreground}" Padding="4,2"/>
-            <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="t" Property="TextDecorations" Value="Underline"/></Trigger></ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
-    </Style>
-
     <Style x:Key="ColFilter" TargetType="Button">
-      <Setter Property="Foreground" Value="#9CA3AF"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="{DynamicResource Subtle}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Background" Value="Transparent"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
             <Border x:Name="bd" Background="Transparent" CornerRadius="4" Padding="5,1" Margin="6,0,0,0">
               <TextBlock Text="{TemplateBinding Content}" Foreground="{TemplateBinding Foreground}" FontSize="11" VerticalAlignment="Center"/>
             </Border>
-            <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="#E5E7EB"/></Trigger></ControlTemplate.Triggers>
+            <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="{DynamicResource Line}"/></Trigger></ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
 
+    <!-- segmented choice, as in All / Active / Blocked -->
+    <Style x:Key="SegBar" TargetType="Border">
+      <Setter Property="Background" Value="{DynamicResource SegFill}"/><Setter Property="CornerRadius" Value="7"/><Setter Property="Padding" Value="2"/><Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
     <Style x:Key="Seg" TargetType="RadioButton">
-      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="RadioButton">
-            <Border x:Name="bd" Background="Transparent" CornerRadius="5" Padding="14,6" Margin="2">
-              <TextBlock x:Name="tx" Text="{TemplateBinding Content}" Foreground="#4B5563" FontWeight="SemiBold"/>
+            <Border x:Name="bd" Background="Transparent" CornerRadius="5" Padding="14,5" BorderThickness="1" BorderBrush="Transparent">
+              <TextBlock x:Name="tx" Text="{TemplateBinding Content}" Foreground="{DynamicResource Muted}" FontWeight="SemiBold"/>
             </Border>
             <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="tx" Property="Foreground" Value="{DynamicResource Ink}"/></Trigger>
               <Trigger Property="IsChecked" Value="True">
-                <Setter TargetName="bd" Property="Background" Value="White"/>
-                <Setter TargetName="tx" Property="Foreground" Value="#0F6CBD"/>
+                <Setter TargetName="bd" Property="Background" Value="{DynamicResource SegOn}"/><Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource Line}"/>
+                <Setter TargetName="tx" Property="Foreground" Value="{DynamicResource Accent}"/>
               </Trigger>
-              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="#ECEEF1"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource Accent}"/></Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
 
+    <!-- text boxes: Tag holds the placeholder shown while the box is empty -->
     <Style TargetType="TextBox">
-      <Setter Property="Padding" Value="10,7"/><Setter Property="BorderBrush" Value="#D1D5DB"/><Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Background" Value="{DynamicResource Card}"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource LineStrong}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="8,6"/>
+      <Setter Property="MinHeight" Value="32"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TextBox">
+            <Border x:Name="bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6">
+              <Grid>
+                <TextBlock x:Name="ph" Text="{TemplateBinding Tag}" Foreground="{DynamicResource Subtle}" Margin="{TemplateBinding Padding}" Padding="2,0,0,0"
+                           VerticalAlignment="{TemplateBinding VerticalContentAlignment}" IsHitTestVisible="False" Visibility="Collapsed" TextTrimming="CharacterEllipsis"/>
+                <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="{TemplateBinding VerticalContentAlignment}" Focusable="False"/>
+              </Grid>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="Text" Value=""><Setter TargetName="ph" Property="Visibility" Value="Visible"/></Trigger>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource LineHover}"/></Trigger>
+              <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource Accent}"/><Setter TargetName="ph" Property="Visibility" Value="Collapsed"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="bd" Property="Opacity" Value="0.55"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers><Trigger Property="AcceptsReturn" Value="True"><Setter Property="VerticalContentAlignment" Value="Stretch"/><Setter Property="VerticalAlignment" Value="Stretch"/></Trigger></Style.Triggers>
     </Style>
-    <Style TargetType="ComboBox"><Setter Property="Padding" Value="8,5"/><Setter Property="VerticalContentAlignment" Value="Center"/></Style>
 
+    <!-- drop-down lists -->
+    <Style TargetType="ComboBox">
+      <Setter Property="Background" Value="{DynamicResource Card}"/>
+      <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource LineStrong}"/>
+      <Setter Property="Padding" Value="10,0,30,0"/>
+      <Setter Property="MinHeight" Value="32"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBox">
+            <Grid>
+              <ToggleButton x:Name="toggle" Focusable="False" ClickMode="Press" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                <ToggleButton.Template>
+                  <ControlTemplate TargetType="ToggleButton">
+                    <Border x:Name="bd" Background="{Binding Background, RelativeSource={RelativeSource AncestorType=ComboBox}}" BorderBrush="{Binding BorderBrush, RelativeSource={RelativeSource AncestorType=ComboBox}}" BorderThickness="1" CornerRadius="6">
+                      <TextBlock Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" FontSize="10" Foreground="{DynamicResource Muted}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,11,0"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                      <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource LineHover}"/></Trigger>
+                      <Trigger Property="IsChecked" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource Accent}"/></Trigger>
+                    </ControlTemplate.Triggers>
+                  </ControlTemplate>
+                </ToggleButton.Template>
+              </ToggleButton>
+              <ContentPresenter x:Name="content" IsHitTestVisible="False" Margin="{TemplateBinding Padding}" VerticalAlignment="Center" HorizontalAlignment="Left"
+                                Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}" ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}"/>
+              <Border x:Name="ring" BorderBrush="{DynamicResource Accent}" BorderThickness="2" CornerRadius="8" Margin="-3" Visibility="Collapsed" IsHitTestVisible="False"/>
+              <Popup x:Name="PART_Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
+                <Border Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="8" Margin="6,4,6,10" Padding="4" Effect="{StaticResource Shadow}"
+                        MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" MaxHeight="{TemplateBinding MaxDropDownHeight}">
+                  <ScrollViewer SnapsToDevicePixels="True"><ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/></ScrollViewer>
+                </Border>
+              </Popup>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="ring" Property="Visibility" Value="Visible"/></Trigger>
+              <Trigger Property="IsDropDownOpen" Value="True"><Setter TargetName="ring" Property="Visibility" Value="Collapsed"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.5"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ComboBoxItem">
+      <Setter Property="Padding" Value="10,7"/>
+      <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBoxItem">
+            <Border x:Name="bd" Background="Transparent" CornerRadius="4" Padding="{TemplateBinding Padding}">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsSelected" Value="True"><Setter TargetName="bd" Property="Background" Value="{DynamicResource AccentSoft}"/></Trigger>
+              <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="bd" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.5"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- check boxes and option buttons -->
+    <Style TargetType="CheckBox">
+      <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="CheckBox">
+            <Grid Background="Transparent">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Border x:Name="box" Width="18" Height="18" CornerRadius="4" BorderThickness="1" BorderBrush="{DynamicResource Subtle}" Background="{DynamicResource Card}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}">
+                <Grid>
+                  <TextBlock x:Name="mark" Text="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="{DynamicResource OnFill}" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/>
+                  <Border x:Name="dash" Width="8" Height="2" Background="{DynamicResource OnFill}" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/>
+                </Grid>
+              </Border>
+              <ContentPresenter x:Name="cp" Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="{TemplateBinding VerticalContentAlignment}" RecognizesAccessKey="True"/>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="HasContent" Value="False"><Setter TargetName="cp" Property="Margin" Value="0"/></Trigger>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="box" Property="BorderBrush" Value="{DynamicResource Ink}"/></Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="box" Property="Background" Value="{DynamicResource AccentFill}"/><Setter TargetName="box" Property="BorderBrush" Value="{DynamicResource AccentFill}"/><Setter TargetName="mark" Property="Visibility" Value="Visible"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="{x:Null}">
+                <Setter TargetName="box" Property="Background" Value="{DynamicResource AccentFill}"/><Setter TargetName="box" Property="BorderBrush" Value="{DynamicResource AccentFill}"/><Setter TargetName="dash" Property="Visibility" Value="Visible"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="box" Property="BorderBrush" Value="{DynamicResource Accent}"/><Setter TargetName="box" Property="BorderThickness" Value="2"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="RadioButton">
+      <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Grid Background="Transparent">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Grid Width="18" Height="18" VerticalAlignment="{TemplateBinding VerticalContentAlignment}">
+                <Ellipse x:Name="ring" Stroke="{DynamicResource Subtle}" StrokeThickness="1" Fill="{DynamicResource Card}"/>
+                <Ellipse x:Name="dot" Width="8" Height="8" Fill="{DynamicResource OnFill}" Visibility="Collapsed"/>
+              </Grid>
+              <ContentPresenter Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="{TemplateBinding VerticalContentAlignment}" RecognizesAccessKey="True"/>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="ring" Property="Stroke" Value="{DynamicResource Ink}"/></Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="ring" Property="Fill" Value="{DynamicResource AccentFill}"/><Setter TargetName="ring" Property="Stroke" Value="{DynamicResource AccentFill}"/><Setter TargetName="dot" Property="Visibility" Value="Visible"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="ring" Property="StrokeThickness" Value="2"/><Setter TargetName="ring" Property="Stroke" Value="{DynamicResource Accent}"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- tooltips wrap, so long explanations stay readable -->
+    <Style TargetType="ToolTip">
+      <Setter Property="HasDropShadow" Value="False"/>
+      <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ToolTip">
+            <Border Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="6" Padding="10,7" Margin="4,4,10,12" MaxWidth="400" Effect="{StaticResource Shadow}">
+              <ContentPresenter>
+                <ContentPresenter.Resources><Style TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/></Style></ContentPresenter.Resources>
+              </ContentPresenter>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- menus opened from a button, as in Entra risk and Respond -->
+    <Style TargetType="ContextMenu">
+      <Setter Property="HasDropShadow" Value="False"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ContextMenu">
+            <Border Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="8" Padding="4" Margin="4,4,10,12" Effect="{StaticResource Shadow}">
+              <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="MenuItem">
+      <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="MenuItem">
+            <Border x:Name="bd" Background="Transparent" CornerRadius="4" Padding="12,8" MinWidth="230">
+              <ContentPresenter ContentSource="Header" RecognizesAccessKey="True"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="bd" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- slim scroll bars -->
+    <Style x:Key="ScrollThumb" TargetType="Thumb">
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Thumb">
+            <Border x:Name="t" Background="{DynamicResource Thumb}" CornerRadius="4"/>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="t" Property="Background" Value="{DynamicResource LineHover}"/></Trigger>
+              <Trigger Property="IsDragging" Value="True"><Setter TargetName="t" Property="Background" Value="{DynamicResource ThumbDrag}"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="ScrollPage" TargetType="RepeatButton">
+      <Setter Property="Focusable" Value="False"/><Setter Property="IsTabStop" Value="False"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RepeatButton"><Border Background="Transparent"/></ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType="ScrollBar">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Width" Value="12"/><Setter Property="MinWidth" Value="12"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ScrollBar">
+            <Grid Background="{TemplateBinding Background}">
+              <Track x:Name="PART_Track" IsDirectionReversed="True" Margin="3,4">
+                <Track.DecreaseRepeatButton><RepeatButton Style="{StaticResource ScrollPage}" Command="ScrollBar.PageUpCommand"/></Track.DecreaseRepeatButton>
+                <Track.IncreaseRepeatButton><RepeatButton Style="{StaticResource ScrollPage}" Command="ScrollBar.PageDownCommand"/></Track.IncreaseRepeatButton>
+                <Track.Thumb><Thumb Style="{StaticResource ScrollThumb}" MinHeight="24"/></Track.Thumb>
+              </Track>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+        <Trigger Property="Orientation" Value="Horizontal">
+          <Setter Property="Width" Value="Auto"/><Setter Property="MinWidth" Value="0"/><Setter Property="Height" Value="12"/><Setter Property="MinHeight" Value="12"/>
+          <Setter Property="Template">
+            <Setter.Value>
+              <ControlTemplate TargetType="ScrollBar">
+                <Grid Background="{TemplateBinding Background}">
+                  <Track x:Name="PART_Track" IsDirectionReversed="False" Margin="4,3">
+                    <Track.DecreaseRepeatButton><RepeatButton Style="{StaticResource ScrollPage}" Command="ScrollBar.PageLeftCommand"/></Track.DecreaseRepeatButton>
+                    <Track.IncreaseRepeatButton><RepeatButton Style="{StaticResource ScrollPage}" Command="ScrollBar.PageRightCommand"/></Track.IncreaseRepeatButton>
+                    <Track.Thumb><Thumb Style="{StaticResource ScrollThumb}" MinWidth="24"/></Track.Thumb>
+                  </Track>
+                </Grid>
+              </ControlTemplate>
+            </Setter.Value>
+          </Setter>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+
+    <!-- tables -->
+    <Style x:Key="Grid" TargetType="DataGrid">
+      <Setter Property="AutoGenerateColumns" Value="False"/><Setter Property="IsReadOnly" Value="True"/><Setter Property="HeadersVisibility" Value="Column"/>
+      <Setter Property="GridLinesVisibility" Value="Horizontal"/><Setter Property="HorizontalGridLinesBrush" Value="{DynamicResource GridLine}"/><Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Background" Value="{DynamicResource Card}"/><Setter Property="RowHeaderWidth" Value="0"/><Setter Property="CanUserAddRows" Value="False"/>
+      <Setter Property="SelectionMode" Value="Single"/><Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+    </Style>
     <Style TargetType="DataGridColumnHeader">
-      <Setter Property="Background" Value="#F9FAFB"/><Setter Property="Foreground" Value="#4B5563"/><Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="Padding" Value="12,10"/><Setter Property="BorderBrush" Value="#E5E7EB"/><Setter Property="BorderThickness" Value="0,0,0,1"/>
+      <Setter Property="Background" Value="{DynamicResource SurfaceAlt}"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="FontSize" Value="12"/><Setter Property="Padding" Value="12,9"/><Setter Property="BorderBrush" Value="{DynamicResource Line}"/><Setter Property="BorderThickness" Value="0,0,0,1"/>
     </Style>
     <Style TargetType="DataGridCell">
-      <Setter Property="BorderThickness" Value="0"/><Setter Property="Padding" Value="12,0"/>
+      <Setter Property="BorderThickness" Value="0"/><Setter Property="Padding" Value="12,0"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="DataGridCell">
@@ -7046,118 +8724,290 @@ $GuiXaml = @'
       </Setter>
     </Style>
     <Style TargetType="DataGridRow">
-      <Setter Property="Background" Value="White"/><Setter Property="MinHeight" Value="40"/>
+      <Setter Property="Background" Value="{DynamicResource Card}"/><Setter Property="MinHeight" Value="38"/>
       <Style.Triggers>
-        <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#F3F8FD"/></Trigger>
-        <Trigger Property="IsSelected" Value="True"><Setter Property="Background" Value="#E6F0FA"/></Trigger>
+        <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="{DynamicResource RowHover}"/></Trigger>
+        <Trigger Property="IsSelected" Value="True"><Setter Property="Background" Value="{DynamicResource AccentSoft}"/></Trigger>
       </Style.Triggers>
     </Style>
+    <Style x:Key="Wrap" TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="Padding" Value="0,6"/></Style>
     <Style x:Key="Cell" TargetType="TextBlock">
       <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
       <Setter Property="ToolTip" Value="{Binding Text, RelativeSource={RelativeSource Self}}"/>
       <Style.Triggers><Trigger Property="Text" Value=""><Setter Property="ToolTip" Value="{x:Null}"/></Trigger></Style.Triggers>
     </Style>
+    <Style x:Key="RiskLevelCell" TargetType="TextBlock" BasedOn="{StaticResource Cell}">
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Style.Triggers>
+        <Trigger Property="Text" Value="High"><Setter Property="Foreground" Value="{DynamicResource DangerText}"/></Trigger>
+        <Trigger Property="Text" Value="Medium"><Setter Property="Foreground" Value="{DynamicResource Warning}"/></Trigger>
+        <Trigger Property="Text" Value="Low"><Setter Property="Foreground" Value="{DynamicResource AccentDark}"/></Trigger>
+        <Trigger Property="Text" Value="Not applicable"><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="FontWeight" Value="Normal"/></Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style x:Key="CellCheck" TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
+      <Setter Property="HorizontalAlignment" Value="Center"/><Setter Property="IsHitTestVisible" Value="False"/><Setter Property="Focusable" Value="False"/>
+    </Style>
     <Style x:Key="Pill" TargetType="Border">
       <Setter Property="CornerRadius" Value="10"/><Setter Property="Padding" Value="10,2"/><Setter Property="HorizontalAlignment" Value="Left"/>
     </Style>
-    <!-- the shell: navigation like the Agent 365 portal, and the cards on Home and All agents -->
+    <Style TargetType="ListBox">
+      <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ListBox">
+            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+              <ScrollViewer Focusable="False" Padding="{TemplateBinding Padding}"><ItemsPresenter/></ScrollViewer>
+            </Border>
+            <ControlTemplate.Triggers><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.5"/></Trigger></ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ListBoxItem">
+      <Setter Property="Padding" Value="6,4"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ListBoxItem">
+            <Border x:Name="bd" Background="Transparent" CornerRadius="5" Padding="{TemplateBinding Padding}" Margin="2,1">
+              <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+              <Trigger Property="IsSelected" Value="True"><Setter TargetName="bd" Property="Background" Value="{DynamicResource AccentSoft}"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.5"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- page layout: a heading, a toolbar card, the content in cards, and a footer with the page's actions -->
+    <Style x:Key="PageHead" TargetType="Border"><Setter Property="Padding" Value="28,20,28,14"/></Style>
+    <Style x:Key="PageTitle" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="24"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+    </Style>
+    <Style x:Key="PageLead" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="Margin" Value="0,3,0,0"/><Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <!-- what the page found, under the heading -->
+    <Style x:Key="SummaryText" TargetType="TextBlock"><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
+    <Style x:Key="SummaryIcon" TargetType="TextBlock">
+      <Setter Property="FontFamily" Value="{StaticResource Icons}"/><Setter Property="FontSize" Value="15"/><Setter Property="Foreground" Value="{DynamicResource Accent}"/>
+      <Setter Property="Margin" Value="0,1,10,0"/><Setter Property="VerticalAlignment" Value="Top"/><Setter Property="Text" Value="&#xE946;"/>
+    </Style>
+    <!-- holds the page's summary TextBlock and hides while it is empty -->
+    <Style x:Key="Summary" TargetType="ContentControl">
+      <Setter Property="Margin" Value="0,12,0,0"/><Setter Property="Focusable" Value="False"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ContentControl">
+            <Border Background="{DynamicResource AccentSoft}" BorderBrush="{DynamicResource AccentLine}" BorderThickness="1" CornerRadius="6" Padding="12,8">
+              <DockPanel><TextBlock Style="{StaticResource SummaryIcon}"/><ContentPresenter/></DockPanel>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+        <DataTrigger Binding="{Binding Content.Text, RelativeSource={RelativeSource Self}}" Value=""><Setter Property="Visibility" Value="Collapsed"/></DataTrigger>
+        <DataTrigger Binding="{Binding Content.Text, RelativeSource={RelativeSource Self}}" Value="{x:Null}"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger>
+      </Style.Triggers>
+    </Style>
+    <Style x:Key="Toolbar" TargetType="Border">
+      <Setter Property="Background" Value="{DynamicResource Card}"/><Setter Property="BorderBrush" Value="{DynamicResource Line}"/><Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="8"/><Setter Property="Padding" Value="12,8"/><Setter Property="Margin" Value="28,0,28,12"/>
+    </Style>
+    <Style x:Key="Surface" TargetType="Border">
+      <Setter Property="Background" Value="{DynamicResource Card}"/><Setter Property="BorderBrush" Value="{DynamicResource Line}"/><Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="8"/><Setter Property="Padding" Value="1"/><Setter Property="Margin" Value="28,0,28,12"/>
+    </Style>
+    <!-- a pane under a table that shows the highlighted row -->
+    <Style x:Key="PaneHead" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="12"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="Margin" Value="12,10,12,6"/>
+    </Style>
+    <Style x:Key="Footer" TargetType="Border">
+      <Setter Property="Background" Value="{DynamicResource Card}"/><Setter Property="BorderBrush" Value="{DynamicResource Line}"/><Setter Property="BorderThickness" Value="0,1,0,0"/><Setter Property="Padding" Value="28,10"/>
+    </Style>
+    <Style x:Key="Note" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="FontSize" Value="12"/><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="FieldLabel" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="12"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="Margin" Value="0,0,0,5"/>
+    </Style>
+    <Style x:Key="SectionTitle" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="15"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="Margin" Value="0,0,0,10"/>
+    </Style>
+    <Style x:Key="DialogTitle" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="18"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+    </Style>
+'@
+
+# Parse a window's XAML with the theme in front of its own resources, and give it the shared brushes.
+function New-XamlWindow {
+    param([string]$Xaml)
+    $themed = if ($Xaml.Contains('<Window.Resources>')) { $Xaml.Replace('<Window.Resources>', "<Window.Resources>`n$ThemeXaml") }
+              else { [regex]::new('<Window\b[^>]*>').Replace($Xaml, { param($m) "$($m.Value)`n  <Window.Resources>`n$ThemeXaml`n  </Window.Resources>" }, 1) }
+    $window = [Windows.Markup.XamlReader]::Parse($themed)
+    if (-not $script:ThemeBrushes) { Set-ConsoleTheme $script:Theme }
+    $window.Resources.MergedDictionaries.Add($script:ThemeBrushes)
+    $window.Add_SourceInitialized({ param($s, $e) Set-TitleBarTheme $s })
+    $window
+}
+
+$GuiXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Agent 365 Bulk Actions" Width="1500" Height="900" MinWidth="1320" MinHeight="640"
+        WindowStartupLocation="CenterScreen" Background="{DynamicResource Canvas}" FontFamily="Segoe UI" FontSize="13"
+        UseLayoutRounding="True" SnapsToDevicePixels="True">
+  <Window.Resources>
+    <!-- the shell: navigation like the Agent 365 portal, the cards on Home and the counts on All agents -->
     <Style x:Key="NavIcon" TargetType="TextBlock">
-      <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/><Setter Property="FontSize" Value="15"/><Setter Property="Width" Value="24"/>
-      <Setter Property="Margin" Value="0,0,10,0"/><Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="FontFamily" Value="{StaticResource Icons}"/><Setter Property="FontSize" Value="16"/><Setter Property="Width" Value="22"/>
+      <Setter Property="Margin" Value="0,0,12,0"/><Setter Property="VerticalAlignment" Value="Center"/>
     </Style>
     <Style x:Key="Nav" TargetType="RadioButton">
-      <Setter Property="GroupName" Value="nav"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="Padding" Value="14,9"/>
+      <Setter Property="GroupName" Value="nav"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="Padding" Value="12,8"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="RadioButton">
-            <Grid x:Name="bg" Background="Transparent" Margin="6,1">
-              <Border x:Name="bar" Width="3" HorizontalAlignment="Left" Background="#0F6CBD" CornerRadius="2" Margin="0,8" Visibility="Hidden"/>
+            <Grid x:Name="bg" Background="Transparent" Margin="8,1">
+              <Border x:Name="fill" CornerRadius="6" Background="Transparent"/>
+              <Border x:Name="bar" Width="3" HorizontalAlignment="Left" Background="{DynamicResource Accent}" CornerRadius="2" Margin="0,9" Visibility="Hidden"/>
               <ContentPresenter Margin="{TemplateBinding Padding}" VerticalAlignment="Center"/>
             </Grid>
             <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bg" Property="Background" Value="#F0F0F0"/></Trigger>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="fill" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="fill" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
               <Trigger Property="IsChecked" Value="True">
-                <Setter TargetName="bar" Property="Visibility" Value="Visible"/><Setter TargetName="bg" Property="Background" Value="#EBEBEB"/><Setter Property="FontWeight" Value="SemiBold"/>
+                <Setter TargetName="bar" Property="Visibility" Value="Visible"/><Setter TargetName="fill" Property="Background" Value="{DynamicResource AccentSoft}"/>
+                <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource AccentDark}"/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
-    <Style x:Key="NavChild" TargetType="RadioButton" BasedOn="{StaticResource Nav}"><Setter Property="Padding" Value="48,8,14,8"/></Style>
+    <Style x:Key="NavChild" TargetType="RadioButton" BasedOn="{StaticResource Nav}"><Setter Property="Padding" Value="46,7,12,7"/></Style>
     <Style x:Key="NavGroup" TargetType="Button">
-      <Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="Padding" Value="14,9"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="Padding" Value="12,8"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="bg" Background="Transparent" Margin="6,1" Padding="{TemplateBinding Padding}">
+            <Border x:Name="bg" Background="Transparent" CornerRadius="6" Margin="8,1" Padding="{TemplateBinding Padding}">
               <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"/>
             </Border>
-            <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bg" Property="Background" Value="#F0F0F0"/></Trigger></ControlTemplate.Triggers>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bg" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="bg" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+            </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
     <Style x:Key="HomeCard" TargetType="Button">
-      <Setter Property="Cursor" Value="Hand"/><Setter Property="Width" Value="236"/><Setter Property="Margin" Value="0,0,14,14"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="Width" Value="262"/><Setter Property="Margin" Value="0,0,16,16"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="bd" Background="White" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="16,12">
+            <Border x:Name="bd" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="10" Padding="18,16" MinHeight="132">
               <ContentPresenter/>
             </Border>
-            <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="#0F6CBD"/></Trigger></ControlTemplate.Triggers>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource Accent}"/><Setter TargetName="bd" Property="Effect" Value="{StaticResource Shadow}"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource Accent}"/></Trigger>
+            </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
-    <Style x:Key="Card" TargetType="Border">
-      <Setter Property="Background" Value="White"/><Setter Property="BorderBrush" Value="{StaticResource Line}"/><Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="CornerRadius" Value="8"/><Setter Property="Padding" Value="16,8"/><Setter Property="Margin" Value="12,0,0,0"/><Setter Property="MinWidth" Value="130"/>
+    <Style x:Key="CardIcon" TargetType="Border">
+      <Setter Property="Width" Value="32"/><Setter Property="Height" Value="32"/><Setter Property="CornerRadius" Value="8"/><Setter Property="Background" Value="{DynamicResource AccentSoft}"/>
+      <Setter Property="HorizontalAlignment" Value="Left"/><Setter Property="Margin" Value="0,0,0,12"/>
     </Style>
-    <Style x:Key="CardLabel" TargetType="TextBlock"><Setter Property="Foreground" Value="{StaticResource Muted}"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
-    <Style x:Key="CardValue" TargetType="TextBlock"><Setter Property="FontSize" Value="24"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="Margin" Value="0,2,0,2"/></Style>
-    <Style x:Key="CardSub" TargetType="TextBlock"><Setter Property="Foreground" Value="{StaticResource Muted}"/><Setter Property="FontSize" Value="12"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
+    <Style x:Key="CardGlyph" TargetType="TextBlock">
+      <Setter Property="FontFamily" Value="{StaticResource Icons}"/><Setter Property="FontSize" Value="16"/><Setter Property="Foreground" Value="{DynamicResource Accent}"/>
+      <Setter Property="HorizontalAlignment" Value="Center"/><Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="CardLabel" TargetType="TextBlock"><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
+    <Style x:Key="CardValue" TargetType="TextBlock"><Setter Property="FontSize" Value="28"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="Margin" Value="0,2,0,2"/></Style>
+    <Style x:Key="CardSub" TargetType="TextBlock"><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="FontSize" Value="12"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
+    <Style x:Key="Stat" TargetType="Border">
+      <Setter Property="Background" Value="{DynamicResource Card}"/><Setter Property="BorderBrush" Value="{DynamicResource Line}"/><Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="8"/><Setter Property="Padding" Value="14,7"/><Setter Property="Margin" Value="10,0,0,0"/><Setter Property="MinWidth" Value="112"/>
+    </Style>
+    <Style x:Key="StatLabel" TargetType="TextBlock"><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="FontSize" Value="12"/></Style>
+    <Style x:Key="StatValue" TargetType="TextBlock"><Setter Property="FontSize" Value="20"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Ink}"/></Style>
+    <Style x:Key="Field" TargetType="StackPanel"><Setter Property="Margin" Value="0,0,16,0"/></Style>
+    <Style x:Key="CmdSep" TargetType="Border"><Setter Property="Width" Value="1"/><Setter Property="Height" Value="20"/><Setter Property="Background" Value="{DynamicResource Line}"/><Setter Property="Margin" Value="6,0"/></Style>
+    <Style x:Key="Chip" TargetType="Border">
+      <Setter Property="Background" Value="{DynamicResource SurfaceAlt}"/><Setter Property="BorderBrush" Value="{DynamicResource Line}"/><Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="13"/><Setter Property="Padding" Value="10,3"/><Setter Property="Margin" Value="10,0,0,0"/><Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
   </Window.Resources>
 
   <Grid>
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
 
-    <!-- top bar -->
-    <Border Grid.Row="0" Background="White" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="20,10">
+    <!-- top bar: the tool, who is signed in and to which tenant -->
+    <Border Grid.Row="0" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Padding="16,9">
       <Grid>
         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-          <TextBlock Text="Agent 365 Bulk Actions" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource Ink}" VerticalAlignment="Center"/>
-          <TextBlock x:Name="Account" Foreground="{StaticResource Muted}" Margin="18,0,0,0" VerticalAlignment="Center"/>
+          <Border Width="30" Height="30" CornerRadius="8" Background="{DynamicResource AccentFill}">
+            <TextBlock Text="&#xE99A;" FontFamily="{StaticResource Icons}" FontSize="16" Foreground="{DynamicResource OnFill}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <TextBlock Text="Agent 365 Bulk Actions" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource Ink}" VerticalAlignment="Center" Margin="12,0,6,0"/>
+          <Border Style="{StaticResource Chip}" Margin="14,0,0,0" ToolTip="The account signed in to Microsoft Graph">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock Text="&#xE77B;" FontFamily="{StaticResource Icons}" FontSize="12" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" Margin="0,0,7,0"/>
+              <TextBlock x:Name="Account" Foreground="{DynamicResource Ink}" FontSize="12" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Chip}" ToolTip="The tenant the tool reads and changes">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock Text="&#xE731;" FontFamily="{StaticResource Icons}" FontSize="12" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" Margin="0,0,7,0"/>
+              <TextBlock x:Name="Tenant" Foreground="{DynamicResource Ink}" FontSize="12" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Border>
         </StackPanel>
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-          <Button x:Name="BtnNewVersion" Content="New version available" Style="{StaticResource Btn}" Foreground="#B45309" Padding="12,6" Margin="0,0,14,0" Visibility="Collapsed" ToolTip="This copy is not the latest version of the tool. Opens the download page on GitHub."/>
-          <TextBlock x:Name="ScopeText" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,14,0" ToolTip="The pages other than All agents cover the agents ticked there, or every agent when none is ticked."/>
-          <Button x:Name="BtnRefresh" Content="Refresh catalog" Style="{StaticResource Btn}" Padding="12,6" ToolTip="Read the agent catalog again. Pages that have read data read it again when you next open them."/>
+          <Button x:Name="BtnNewVersion" Style="{StaticResource Btn}" Foreground="{DynamicResource Warning}" BorderBrush="{DynamicResource WarningLine}" Background="{DynamicResource WarningSoft}" Margin="0,0,14,0" Visibility="Collapsed" ToolTip="This copy is not the latest version of the tool. Opens the download page on GitHub.">
+            <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource BtnIcon}" Text="&#xE896;"/><TextBlock Text="New version available"/></StackPanel>
+          </Button>
+          <TextBlock x:Name="ScopeText" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" Margin="0,0,14,0" ToolTip="The pages other than All agents cover the agents ticked there, or every agent when none is ticked."/>
+          <Button x:Name="BtnRefresh" Style="{StaticResource Btn}" ToolTip="Read the agent catalog again. Pages that have read data read it again when you next open them.">
+            <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource BtnIcon}" Text="&#xE72C;"/><TextBlock Text="Refresh catalog"/></StackPanel>
+          </Button>
+          <Button x:Name="BtnTheme" Style="{StaticResource Btn}" Padding="9,6" Margin="8,0,0,0" ToolTip="Light or dark mode" AutomationProperties.Name="Light or dark mode"><TextBlock x:Name="ThemeIcon" Style="{StaticResource BtnIcon}" Margin="0"/></Button>
         </StackPanel>
       </Grid>
     </Border>
 
     <Grid Grid.Row="1">
-      <Grid.ColumnDefinitions><ColumnDefinition Width="216"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="224"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
 
       <!-- navigation, grouped like the Agent 365 portal -->
-      <Border Background="#FAFAFA" BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
+      <Border Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0">
         <ScrollViewer VerticalScrollBarVisibility="Auto">
-          <StackPanel Margin="0,10,0,10">
+          <StackPanel Margin="0,12,0,12">
             <RadioButton x:Name="NavHome" Style="{StaticResource Nav}" Tag="home"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource NavIcon}" Text="&#xE80F;"/><TextBlock Text="Home"/></StackPanel></RadioButton>
-            <Button x:Name="NavAgentsGroup" Style="{StaticResource NavGroup}" Tag="AgentsKids">
-              <DockPanel><TextBlock x:Name="AgentsChevron" DockPanel.Dock="Right" FontFamily="Segoe MDL2 Assets" FontSize="10" VerticalAlignment="Center" Text="&#xE70E;"/>
+            <Button x:Name="NavAgentsGroup" Style="{StaticResource NavGroup}" Tag="AgentsKids" Margin="0,6,0,0">
+              <DockPanel><TextBlock x:Name="AgentsChevron" DockPanel.Dock="Right" FontFamily="Segoe MDL2 Assets" FontSize="10" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" Text="&#xE70E;"/>
                 <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource NavIcon}" Text="&#xE99A;"/><TextBlock Text="Agents"/></StackPanel></DockPanel>
             </Button>
             <StackPanel x:Name="AgentsKids">
               <RadioButton x:Name="NavAgents" Style="{StaticResource NavChild}" Tag="agents" Content="All agents" IsChecked="True"/>
+              <RadioButton x:Name="NavRequests" Style="{StaticResource NavChild}" Tag="requests" Content="Requests" ToolTip="Agents waiting for an administrator to publish, update, activate or open them to people"/>
               <RadioButton x:Name="NavShadow" Style="{StaticResource NavChild}" Tag="shadow" Content="Shadow AI" ToolTip="Local AI agents and shadow AI on devices onboarded to Microsoft Defender for Endpoint"/>
               <RadioButton x:Name="NavTools" Style="{StaticResource NavChild}" Tag="tools" Content="Tools" ToolTip="Which MCP servers each agent may reach, sets up and calls, and a per-agent block"/>
+              <RadioButton x:Name="NavPlugins" Style="{StaticResource NavChild}" Tag="plugins" Content="Plugins and skills" ToolTip="Plugins, skills and MCP servers in the catalog and on devices, and which can be blocked"/>
             </StackPanel>
-            <RadioButton x:Name="NavUsers" Style="{StaticResource Nav}" Tag="users" ToolTip="Who uses which agent, and whether each user has an Agent 365 or E7 license"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource NavIcon}" Text="&#xE716;"/><TextBlock Text="Users"/></StackPanel></RadioButton>
-            <Button x:Name="NavSecurityGroup" Style="{StaticResource NavGroup}" Tag="SecurityKids">
-              <DockPanel><TextBlock x:Name="SecurityChevron" DockPanel.Dock="Right" FontFamily="Segoe MDL2 Assets" FontSize="10" VerticalAlignment="Center" Text="&#xE70E;"/>
+            <RadioButton x:Name="NavUsers" Style="{StaticResource Nav}" Tag="users" Margin="0,6,0,0" ToolTip="Who uses which agent, and whether each user has an Agent 365 or E7 license"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource NavIcon}" Text="&#xE716;"/><TextBlock Text="Users"/></StackPanel></RadioButton>
+            <Button x:Name="NavSecurityGroup" Style="{StaticResource NavGroup}" Tag="SecurityKids" Margin="0,6,0,0">
+              <DockPanel><TextBlock x:Name="SecurityChevron" DockPanel.Dock="Right" FontFamily="Segoe MDL2 Assets" FontSize="10" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" Text="&#xE70E;"/>
                 <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource NavIcon}" Text="&#xEA18;"/><TextBlock Text="Security"/></StackPanel></DockPanel>
             </Button>
             <StackPanel x:Name="SecurityKids">
@@ -7175,175 +9025,267 @@ $GuiXaml = @'
 
         <!-- Home: the state of the catalog, and the security pages' findings once they have been read -->
         <ScrollViewer x:Name="PageHome" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
-          <StackPanel Margin="28,22,28,22">
-            <TextBlock Text="Home" FontSize="26" FontWeight="SemiBold" Foreground="{StaticResource Ink}"/>
-            <TextBlock Foreground="{StaticResource Muted}" Margin="0,4,0,20" TextWrapping="Wrap" Text="The state of the agents in your catalog. Select a card to open the page behind it. Security cards fill in once their page has been opened."/>
-            <TextBlock Text="Agents" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="0,0,0,10"/>
+          <StackPanel Margin="28,20,12,20">
+            <TextBlock Text="Home" Style="{StaticResource PageTitle}"/>
+            <TextBlock Style="{StaticResource PageLead}" Margin="0,3,0,22" Text="The state of the agents in your catalog. Select a card to open the page behind it. Security cards fill in once their page has been opened."/>
+            <TextBlock Text="Agents" Style="{StaticResource SectionTitle}"/>
             <WrapPanel>
-              <Button Style="{StaticResource HomeCard}" Tag="agents"><StackPanel><TextBlock Style="{StaticResource CardLabel}" Text="Total agents"/><TextBlock x:Name="HomeTotal" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeTotalSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
-              <Button Style="{StaticResource HomeCard}" Tag="agents:blocked"><StackPanel><TextBlock Style="{StaticResource CardLabel}" Text="Blocked"/><TextBlock x:Name="HomeBlocked" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeBlockedSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
-              <Button Style="{StaticResource HomeCard}" Tag="agents:owner"><StackPanel><TextBlock Style="{StaticResource CardLabel}" Text="Shared agents without an owner"/><TextBlock x:Name="HomeNoOwner" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeNoOwnerSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
-              <Button Style="{StaticResource HomeCard}" Tag="ca"><StackPanel><TextBlock Style="{StaticResource CardLabel}" Text="With an Entra agent identity"/><TextBlock x:Name="HomeIdentity" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeIdentitySub" Style="{StaticResource CardSub}"/></StackPanel></Button>
+              <Button Style="{StaticResource HomeCard}" Tag="agents"><StackPanel>
+                <Border Style="{StaticResource CardIcon}"><TextBlock Style="{StaticResource CardGlyph}" Text="&#xE99A;"/></Border>
+                <TextBlock Style="{StaticResource CardLabel}" Text="Total agents"/><TextBlock x:Name="HomeTotal" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeTotalSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
+              <Button Style="{StaticResource HomeCard}" Tag="agents:blocked"><StackPanel>
+                <Border Style="{StaticResource CardIcon}" Background="{DynamicResource DangerSoft}"><TextBlock Style="{StaticResource CardGlyph}" Foreground="{DynamicResource Danger}" Text="&#xE733;"/></Border>
+                <TextBlock Style="{StaticResource CardLabel}" Text="Blocked"/><TextBlock x:Name="HomeBlocked" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeBlockedSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
+              <Button Style="{StaticResource HomeCard}" Tag="agents:owner"><StackPanel>
+                <Border Style="{StaticResource CardIcon}" Background="{DynamicResource WarningSoft}"><TextBlock Style="{StaticResource CardGlyph}" Foreground="{DynamicResource Warning}" Text="&#xE77B;"/></Border>
+                <TextBlock Style="{StaticResource CardLabel}" Text="Shared agents without an owner"/><TextBlock x:Name="HomeNoOwner" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeNoOwnerSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
+              <Button Style="{StaticResource HomeCard}" Tag="ca"><StackPanel>
+                <Border Style="{StaticResource CardIcon}"><TextBlock Style="{StaticResource CardGlyph}" Text="&#xE8D7;"/></Border>
+                <TextBlock Style="{StaticResource CardLabel}" Text="With an Entra agent identity"/><TextBlock x:Name="HomeIdentity" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeIdentitySub" Style="{StaticResource CardSub}"/></StackPanel></Button>
+              <Button Style="{StaticResource HomeCard}" Tag="requests"><StackPanel>
+                <Border Style="{StaticResource CardIcon}"><TextBlock Style="{StaticResource CardGlyph}" Text="&#xE9D5;"/></Border>
+                <TextBlock Style="{StaticResource CardLabel}" Text="Requests waiting"/><TextBlock x:Name="HomeRequests" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeRequestsSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
             </WrapPanel>
-            <TextBlock Text="Security" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="0,8,0,10"/>
+            <TextBlock Text="Security" Style="{StaticResource SectionTitle}" Margin="0,8,0,10"/>
             <WrapPanel>
-              <Button Style="{StaticResource HomeCard}" Tag="alerts"><StackPanel><TextBlock Style="{StaticResource CardLabel}" Text="Defender alerts, 30 days"/><TextBlock x:Name="HomeAlerts" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeAlertsSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
-              <Button Style="{StaticResource HomeCard}" Tag="agents:indicators"><StackPanel><TextBlock Style="{StaticResource CardLabel}" Text="Agents with risk indicators"/><TextBlock x:Name="HomeIndicators" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeIndicatorsSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
-              <Button Style="{StaticResource HomeCard}" Tag="ca"><StackPanel><TextBlock Style="{StaticResource CardLabel}" Text="Not protected by Conditional Access"/><TextBlock x:Name="HomeCa" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeCaSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
-              <Button Style="{StaticResource HomeCard}" Tag="tools:unused"><StackPanel><TextBlock Style="{StaticResource CardLabel}" Text="Unused MCP permissions"/><TextBlock x:Name="HomeMcp" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeMcpSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
-              <Button Style="{StaticResource HomeCard}" Tag="users:unlicensed"><StackPanel><TextBlock Style="{StaticResource CardLabel}" Text="Users without a license"/><TextBlock x:Name="HomeUsers" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeUsersSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
+              <Button Style="{StaticResource HomeCard}" Tag="alerts"><StackPanel>
+                <Border Style="{StaticResource CardIcon}" Background="{DynamicResource DangerSoft}"><TextBlock Style="{StaticResource CardGlyph}" Foreground="{DynamicResource Danger}" Text="&#xE7BA;"/></Border>
+                <TextBlock Style="{StaticResource CardLabel}" Text="Defender alerts, 30 days"/><TextBlock x:Name="HomeAlerts" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeAlertsSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
+              <Button Style="{StaticResource HomeCard}" Tag="agents:indicators"><StackPanel>
+                <Border Style="{StaticResource CardIcon}" Background="{DynamicResource WarningSoft}"><TextBlock Style="{StaticResource CardGlyph}" Foreground="{DynamicResource Warning}" Text="&#xE9D9;"/></Border>
+                <TextBlock Style="{StaticResource CardLabel}" Text="Agents at Medium or High risk"/><TextBlock x:Name="HomeIndicators" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeIndicatorsSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
+              <Button Style="{StaticResource HomeCard}" Tag="ca"><StackPanel>
+                <Border Style="{StaticResource CardIcon}"><TextBlock Style="{StaticResource CardGlyph}" Text="&#xE72E;"/></Border>
+                <TextBlock Style="{StaticResource CardLabel}" Text="Not protected by Conditional Access"/><TextBlock x:Name="HomeCa" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeCaSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
+              <Button Style="{StaticResource HomeCard}" Tag="tools:unused"><StackPanel>
+                <Border Style="{StaticResource CardIcon}"><TextBlock Style="{StaticResource CardGlyph}" Text="&#xE90F;"/></Border>
+                <TextBlock Style="{StaticResource CardLabel}" Text="Unused MCP permissions"/><TextBlock x:Name="HomeMcp" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeMcpSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
+              <Button Style="{StaticResource HomeCard}" Tag="users:unlicensed"><StackPanel>
+                <Border Style="{StaticResource CardIcon}"><TextBlock Style="{StaticResource CardGlyph}" Text="&#xE716;"/></Border>
+                <TextBlock Style="{StaticResource CardLabel}" Text="Users without a license"/><TextBlock x:Name="HomeUsers" Style="{StaticResource CardValue}" Text="-"/><TextBlock x:Name="HomeUsersSub" Style="{StaticResource CardSub}"/></StackPanel></Button>
             </WrapPanel>
           </StackPanel>
         </ScrollViewer>
 
         <!-- All agents: the registry -->
         <Grid x:Name="PageAgents">
-          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-          <Grid Grid.Row="0" Margin="24,16,24,0">
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+          <Grid Grid.Row="0" Margin="28,20,28,14">
             <StackPanel VerticalAlignment="Center">
-              <TextBlock Text="All agents" FontSize="26" FontWeight="SemiBold" Foreground="{StaticResource Ink}"/>
-              <TextBlock Foreground="{StaticResource Muted}" Margin="0,4,0,0" Text="Find, inspect, contain and govern the agents in your catalog. Tick agents to act on them."/>
+              <TextBlock Text="All agents" Style="{StaticResource PageTitle}"/>
+              <TextBlock Style="{StaticResource PageLead}" Text="Find, inspect, contain and govern the agents in your catalog. Tick agents to act on them."/>
             </StackPanel>
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-              <Border Style="{StaticResource Card}"><StackPanel><TextBlock Style="{StaticResource CardLabel}" Text="Total agents"/><TextBlock x:Name="CountTotal" Style="{StaticResource CardValue}"/></StackPanel></Border>
-              <Border Style="{StaticResource Card}"><StackPanel><TextBlock Style="{StaticResource CardLabel}" Text="Blocked"/><TextBlock x:Name="CountBlocked" Style="{StaticResource CardValue}" Foreground="#C42B1C"/></StackPanel></Border>
-              <Border Style="{StaticResource Card}"><StackPanel><TextBlock Style="{StaticResource CardLabel}" Text="Showing"/><TextBlock x:Name="CountShown" Style="{StaticResource CardValue}"/></StackPanel></Border>
+              <Border Style="{StaticResource Stat}"><StackPanel><TextBlock Style="{StaticResource StatLabel}" Text="Total agents"/><TextBlock x:Name="CountTotal" Style="{StaticResource StatValue}"/></StackPanel></Border>
+              <Border Style="{StaticResource Stat}"><StackPanel><TextBlock Style="{StaticResource StatLabel}" Text="Blocked"/><TextBlock x:Name="CountBlocked" Style="{StaticResource StatValue}" Foreground="{DynamicResource Danger}"/></StackPanel></Border>
+              <Border Style="{StaticResource Stat}"><StackPanel><TextBlock Style="{StaticResource StatLabel}" Text="Showing"/><TextBlock x:Name="CountShown" Style="{StaticResource StatValue}" Foreground="{DynamicResource Accent}"/></StackPanel></Border>
             </StackPanel>
           </Grid>
 
-          <!-- toolbar -->
-          <Border Grid.Row="1" Padding="24,14,24,6">
-            <Grid>
-              <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-              <Grid Grid.Row="0">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="320"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                <TextBox x:Name="Search" Grid.Column="0" ToolTip="Search by name, publisher, platform or id"/>
-                <TextBlock Grid.Column="0" Text="Search agents" Foreground="#9CA3AF" IsHitTestVisible="False" Margin="12,0,0,0" VerticalAlignment="Center">
-                  <TextBlock.Style>
-                    <Style TargetType="TextBlock">
-                      <Setter Property="Visibility" Value="Collapsed"/>
-                      <Style.Triggers><DataTrigger Binding="{Binding Text, ElementName=Search}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers>
-                    </Style>
-                  </TextBlock.Style>
-                </TextBlock>
-                <Border Grid.Column="1" Background="#E5E7EB" CornerRadius="7" Margin="14,0,0,0" Padding="1">
+          <!-- search, state and the extra columns -->
+          <Border Grid.Row="1" Style="{StaticResource Toolbar}">
+            <DockPanel>
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                <TextBlock Text="Show" Style="{StaticResource Note}" Margin="0,0,12,0"/>
+                <CheckBox x:Name="DetailColsBox" Content="Tools and sharing columns" Margin="0,0,16,0" ToolTip="Adds tools, MCP servers, what each package holds, tags, sharing and channels to the grid (reads Defender agent records once)."/>
+                <CheckBox x:Name="RiskColsBox" Content="Risk columns" Margin="0,0,16,0" ToolTip="Adds Defender's risk level with its exposure, blast radius and runtime parts, its risk indicators, and Entra ID Protection's risk detections (last 90 days). Refresh catalog reads them again."/>
+                <CheckBox x:Name="AgentsOnlyBox" Content="Copilot agents only"/>
+              </StackPanel>
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Grid Width="340">
+                  <TextBox x:Name="Search" Padding="32,6,8,6" Tag="Search by name, publisher, platform or id" ToolTip="Search by name, publisher, platform or id"/>
+                  <TextBlock Text="&#xE721;" FontFamily="{StaticResource Icons}" FontSize="13" Foreground="{DynamicResource Subtle}" Margin="11,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                </Grid>
+                <Border Style="{StaticResource SegBar}" Margin="12,0,0,0">
                   <StackPanel Orientation="Horizontal">
                     <RadioButton x:Name="FltAll" Content="All" GroupName="f" IsChecked="True" Style="{StaticResource Seg}"/>
                     <RadioButton x:Name="FltActive" Content="Active" GroupName="f" Style="{StaticResource Seg}"/>
                     <RadioButton x:Name="FltBlocked" Content="Blocked" GroupName="f" Style="{StaticResource Seg}"/>
                   </StackPanel>
                 </Border>
-                <Button x:Name="BtnReset" Grid.Column="2" Content="Reset filters" Style="{StaticResource Btn}" Padding="14,6" Margin="16,0,0,0" HorizontalAlignment="Left" IsEnabled="False"/>
-                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
-                  <CheckBox x:Name="DetailColsBox" Content="Tools and sharing columns" Margin="0,0,18,0" ToolTip="Adds tools, MCP servers, sharing and channels to the grid (reads Defender agent records once)."/>
-                  <CheckBox x:Name="RiskColsBox" Content="Risk indicator columns" Margin="0,0,18,0" ToolTip="Adds Defender's risk indicators and Entra ID Protection's risk detections (last 90 days) to the grid. Refresh catalog reads them again."/>
-                  <CheckBox x:Name="AgentsOnlyBox" Content="Copilot agents only"/>
+              </StackPanel>
+            </DockPanel>
+          </Border>
+
+          <!-- filters: a label over each list -->
+          <Border Grid.Row="2" Style="{StaticResource Toolbar}" Padding="16,12,16,14">
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="1.3*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+              <DockPanel Grid.Row="0" Grid.ColumnSpan="5" Margin="0,0,0,10">
+                <Button x:Name="BtnReset" DockPanel.Dock="Right" Content="Reset filters" Style="{StaticResource BtnLink}" IsEnabled="False"/>
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock Text="&#xE71C;" FontFamily="{StaticResource Icons}" FontSize="13" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                  <TextBlock Text="Filters" FontWeight="SemiBold" Foreground="{DynamicResource Ink}" VerticalAlignment="Center"/>
+                  <TextBlock Style="{StaticResource Note}" Margin="10,0,0,0" Text="Narrow the list by activity, risk, ownership, tools and access."/>
                 </StackPanel>
-              </Grid>
-              <Border Grid.Row="1" Background="White" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="14,10" Margin="0,12,0,0">
-                <StackPanel>
-                <WrapPanel VerticalAlignment="Center">
-                  <TextBlock Text="FILTER BY" FontWeight="SemiBold" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,14,0"/>
-                  <TextBlock Text="Stale" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                  <ComboBox x:Name="StaleBox" Width="205" SelectedIndex="0">
-                    <ComboBoxItem Content="None" Tag=""/>
-                    <ComboBoxItem Content="No activity for 7+ days" Tag="activity:7"/>
-                    <ComboBoxItem Content="No activity for 14+ days" Tag="activity:14"/>
-                    <ComboBoxItem Content="No activity for 21+ days" Tag="activity:21"/>
-                    <ComboBoxItem Content="No activity for 29+ days" Tag="activity:29"/>
-                    <ComboBoxItem Content="Not modified for 30+ days" Tag="modified:30"/>
-                    <ComboBoxItem Content="Not modified for 60+ days" Tag="modified:60"/>
-                    <ComboBoxItem Content="Not modified for 90+ days" Tag="modified:90"/>
-                    <ComboBoxItem Content="Not modified for 180+ days" Tag="modified:180"/>
-                    <ComboBoxItem Content="Not modified for 365+ days" Tag="modified:365"/>
-                  </ComboBox>
-                  <CheckBox x:Name="NeverSeenBox" Content="include never seen" VerticalAlignment="Center" Margin="12,0,0,0" IsEnabled="False" ToolTip="Activity filters only: also match agents with no telemetry in the last 30 days"/>
-                  <Rectangle Width="1" Fill="{StaticResource Line}" Margin="22,2,22,2"/>
-                  <TextBlock Text="Risk" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                  <ComboBox x:Name="RiskBox" Width="175" SelectedIndex="0">
-                    <ComboBoxItem Content="None" Tag=""/>
-                    <ComboBoxItem Content="Informational or above" Tag="Informational"/>
-                    <ComboBoxItem Content="Low or above" Tag="Low"/>
-                    <ComboBoxItem Content="Medium or above" Tag="Medium"/>
-                    <ComboBoxItem Content="High only" Tag="High"/>
-                  </ComboBox>
-                  <TextBlock Text="from" VerticalAlignment="Center" Margin="10,0,8,0"/>
-                  <ComboBox x:Name="SignalBox" Width="155" SelectedIndex="0" ToolTip="Alerts come from Security for AI. Detections are BehaviorInfo records (real-time protection, Prompt Shield) that may never raise an alert.">
-                    <ComboBoxItem Content="Alerts + detections" Tag="Both"/>
-                    <ComboBoxItem Content="Alerts only" Tag="Alerts"/>
-                    <ComboBoxItem Content="Detections only" Tag="Detections"/>
-                  </ComboBox>
-                  <Rectangle Width="1" Fill="{StaticResource Line}" Margin="22,2,22,2"/>
-                  <TextBlock Text="Indicators" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                  <ComboBox x:Name="IndicatorBox" Width="215" SelectedIndex="0" ToolTip="Defender's risk indicators, and Entra ID Protection's risk detections of the last 90 days. Shows the Risk indicators and Entra risk columns.">
-                    <ComboBoxItem Content="None" Tag=""/>
-                    <ComboBoxItem Content="Any besides Published agent" Tag="notable"/>
-                    <ComboBoxItem Content="Active threat" Tag="activeThreat"/>
-                    <ComboBoxItem Content="At risk in Entra" Tag="entra"/>
-                  </ComboBox>
-                </WrapPanel>
-                <WrapPanel VerticalAlignment="Center" Margin="0,10,0,0">
-                  <TextBlock Text="" Width="84"/>
-                  <TextBlock Text="Ownership" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                  <ComboBox x:Name="OwnerBox" Width="190" SelectedIndex="0" ToolTip="Shared agents whose owner is missing, deleted or disabled, with a suggested replacement">
-                    <ComboBoxItem Content="None" Tag=""/>
-                    <ComboBoxItem Content="Needs an owner" Tag="needs"/>
-                    <ComboBoxItem Content="Missing an Entra sponsor" Tag="nosponsor"/>
-                    <ComboBoxItem Content="Missing a sponsor or owner (Entra)" Tag="noboth"/>
-                  </ComboBox>
-                  <TextBlock Text="Blocked" VerticalAlignment="Center" Margin="14,0,8,0"/>
-                  <ComboBox x:Name="BlockedBox" Width="165" SelectedIndex="0" ToolTip="How long an agent has stayed blocked, from this tool's logs and the 30-day audit trail">
-                    <ComboBoxItem Content="None" Tag=""/>
-                    <ComboBoxItem Content="Any time" Tag="0"/>
-                    <ComboBoxItem Content="7+ days" Tag="7"/>
-                    <ComboBoxItem Content="30+ days" Tag="30"/>
-                    <ComboBoxItem Content="60+ days" Tag="60"/>
-                    <ComboBoxItem Content="90+ days" Tag="90"/>
-                  </ComboBox>
-                  <Rectangle Width="1" Fill="{StaticResource Line}" Margin="22,2,22,2"/>
-                  <TextBlock Text="Match" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                  <Border Background="#E5E7EB" CornerRadius="7" Padding="1" VerticalAlignment="Center">
-                    <StackPanel Orientation="Horizontal">
-                      <RadioButton x:Name="MatchAll" Content="All" GroupName="m" IsChecked="True" Style="{StaticResource Seg}" ToolTip="An agent must match every active Stale, Risk and Indicators filter (default)"/>
-                      <RadioButton x:Name="MatchAny" Content="Any" GroupName="m" Style="{StaticResource Seg}" ToolTip="An agent may match any one of the active Stale, Risk and Indicators filters"/>
-                    </StackPanel>
-                  </Border>
-                </WrapPanel>
-                <WrapPanel VerticalAlignment="Center" Margin="0,10,0,0">
-                  <TextBlock Text="" Width="84"/>
-                  <TextBlock Text="Tools" VerticalAlignment="Center" Margin="0,0,8,0" Width="64" TextAlignment="Right"/>
-                  <ComboBox x:Name="ToolsBox" Width="190" SelectedIndex="0" ToolTip="Reads Defender's declared tools and MCP servers for each agent">
-                    <ComboBoxItem Content="None" Tag=""/>
-                    <ComboBoxItem Content="Uses an MCP server" Tag="mcp"/>
-                    <ComboBoxItem Content="Has declared tools" Tag="tools"/>
-                    <ComboBoxItem Content="Has no declared tools" Tag="none"/>
-                  </ComboBox>
-                  <TextBlock Text="Permissions" VerticalAlignment="Center" Margin="22,0,8,0"/>
-                  <ComboBox x:Name="PermBox" Width="250" SelectedIndex="0" ToolTip="Scans the Entra permissions of every agent that has an identity (a few minutes the first time)">
-                    <ComboBoxItem Content="None" Tag=""/>
-                    <ComboBoxItem Content="Holds any Entra permission" Tag="any"/>
-                    <ComboBoxItem Content="Holds a Microsoft Graph application permission" Tag="graphapp"/>
-                    <ComboBoxItem Content="Holds an MCP server permission" Tag="mcp"/>
-                  </ComboBox>
-                  <TextBlock Text="Access" VerticalAlignment="Center" Margin="22,0,8,0"/>
-                  <ComboBox x:Name="AccessBox" Width="190" SelectedIndex="0" ToolTip="Who each agent is available to. Narrowing it is a softer step than blocking.">
-                    <ComboBoxItem Content="None" Tag=""/>
-                    <ComboBoxItem Content="Open to everyone" Tag="allowedForAll"/>
-                    <ComboBoxItem Content="Restricted to some" Tag="allowedForSome"/>
-                    <ComboBoxItem Content="Available to nobody" Tag="allowedForNone"/>
-                  </ComboBox>
-                </WrapPanel>
-                </StackPanel>
-              </Border>
+              </DockPanel>
+
+              <StackPanel Grid.Row="1" Grid.Column="0" Style="{StaticResource Field}">
+                <DockPanel>
+                  <CheckBox x:Name="NeverSeenBox" DockPanel.Dock="Right" Content="include never seen" FontSize="12" Margin="0,0,0,5" IsEnabled="False" ToolTip="Activity filters only: also match agents with no telemetry in the last 30 days"/>
+                  <TextBlock Text="Stale" Style="{StaticResource FieldLabel}"/>
+                </DockPanel>
+                <ComboBox x:Name="StaleBox" SelectedIndex="0">
+                  <ComboBoxItem Content="No filter" Tag=""/>
+                  <ComboBoxItem Content="No activity for 7+ days" Tag="activity:7"/>
+                  <ComboBoxItem Content="No activity for 14+ days" Tag="activity:14"/>
+                  <ComboBoxItem Content="No activity for 21+ days" Tag="activity:21"/>
+                  <ComboBoxItem Content="No activity for 29+ days" Tag="activity:29"/>
+                  <ComboBoxItem Content="Not modified for 30+ days" Tag="modified:30"/>
+                  <ComboBoxItem Content="Not modified for 60+ days" Tag="modified:60"/>
+                  <ComboBoxItem Content="Not modified for 90+ days" Tag="modified:90"/>
+                  <ComboBoxItem Content="Not modified for 180+ days" Tag="modified:180"/>
+                  <ComboBoxItem Content="Not modified for 365+ days" Tag="modified:365"/>
+                </ComboBox>
+              </StackPanel>
+              <StackPanel Grid.Row="1" Grid.Column="1" Style="{StaticResource Field}">
+                <TextBlock Text="Risk" Style="{StaticResource FieldLabel}"/>
+                <ComboBox x:Name="RiskBox" SelectedIndex="0">
+                  <ComboBoxItem Content="No filter" Tag=""/>
+                  <ComboBoxItem Content="Informational or above" Tag="Informational"/>
+                  <ComboBoxItem Content="Low or above" Tag="Low"/>
+                  <ComboBoxItem Content="Medium or above" Tag="Medium"/>
+                  <ComboBoxItem Content="High only" Tag="High"/>
+                </ComboBox>
+              </StackPanel>
+              <StackPanel Grid.Row="1" Grid.Column="2" Style="{StaticResource Field}">
+                <TextBlock Text="Risk from" Style="{StaticResource FieldLabel}"/>
+                <ComboBox x:Name="SignalBox" SelectedIndex="0" ToolTip="Alerts come from Security for AI. Detections are BehaviorInfo records (real-time protection, Prompt Shield) that may never raise an alert.">
+                  <ComboBoxItem Content="Alerts + detections" Tag="Both"/>
+                  <ComboBoxItem Content="Alerts only" Tag="Alerts"/>
+                  <ComboBoxItem Content="Detections only" Tag="Detections"/>
+                </ComboBox>
+              </StackPanel>
+              <StackPanel Grid.Row="1" Grid.Column="3" Style="{StaticResource Field}">
+                <TextBlock Text="Risk level" Style="{StaticResource FieldLabel}"/>
+                <ComboBox x:Name="IndicatorBox" SelectedIndex="0" ToolTip="Defender's risk level and indicators, and Entra ID Protection's risk detections of the last 90 days. Shows the risk columns.">
+                  <ComboBoxItem Content="No filter" Tag=""/>
+                  <ComboBoxItem Content="High risk level" Tag="high"/>
+                  <ComboBoxItem Content="Medium or higher" Tag="medium"/>
+                  <ComboBoxItem Content="Any besides Published agent" Tag="notable"/>
+                  <ComboBoxItem Content="Active threat" Tag="activeThreat"/>
+                  <ComboBoxItem Content="At risk in Entra" Tag="entra"/>
+                </ComboBox>
+              </StackPanel>
+              <StackPanel Grid.Row="1" Grid.Column="4">
+                <TextBlock Text="Match" Style="{StaticResource FieldLabel}"/>
+                <Border Style="{StaticResource SegBar}" HorizontalAlignment="Left">
+                  <StackPanel Orientation="Horizontal">
+                    <RadioButton x:Name="MatchAll" Content="All" GroupName="m" IsChecked="True" Style="{StaticResource Seg}" ToolTip="An agent must match every active Stale, Risk and Risk level filter (default)"/>
+                    <RadioButton x:Name="MatchAny" Content="Any" GroupName="m" Style="{StaticResource Seg}" ToolTip="An agent may match any one of the active Stale, Risk and Risk level filters"/>
+                  </StackPanel>
+                </Border>
+              </StackPanel>
+
+              <StackPanel Grid.Row="2" Grid.Column="0" Style="{StaticResource Field}" Margin="0,12,16,0">
+                <TextBlock Text="Ownership" Style="{StaticResource FieldLabel}"/>
+                <ComboBox x:Name="OwnerBox" SelectedIndex="0" ToolTip="Shared agents whose owner is missing, deleted or disabled, with a suggested replacement">
+                  <ComboBoxItem Content="No filter" Tag=""/>
+                  <ComboBoxItem Content="Needs an owner" Tag="needs"/>
+                  <ComboBoxItem Content="Missing an Entra sponsor" Tag="nosponsor"/>
+                  <ComboBoxItem Content="Missing a sponsor or owner (Entra)" Tag="noboth"/>
+                </ComboBox>
+              </StackPanel>
+              <StackPanel Grid.Row="2" Grid.Column="1" Style="{StaticResource Field}" Margin="0,12,16,0">
+                <TextBlock Text="Blocked for" Style="{StaticResource FieldLabel}"/>
+                <ComboBox x:Name="BlockedBox" SelectedIndex="0" ToolTip="How long an agent has stayed blocked, from this tool's logs and the 30-day audit trail">
+                  <ComboBoxItem Content="No filter" Tag=""/>
+                  <ComboBoxItem Content="Any time" Tag="0"/>
+                  <ComboBoxItem Content="7+ days" Tag="7"/>
+                  <ComboBoxItem Content="30+ days" Tag="30"/>
+                  <ComboBoxItem Content="60+ days" Tag="60"/>
+                  <ComboBoxItem Content="90+ days" Tag="90"/>
+                </ComboBox>
+              </StackPanel>
+              <StackPanel Grid.Row="2" Grid.Column="2" Style="{StaticResource Field}" Margin="0,12,16,0">
+                <TextBlock Text="Tools" Style="{StaticResource FieldLabel}"/>
+                <ComboBox x:Name="ToolsBox" SelectedIndex="0" ToolTip="What Defender says each agent declares, and what the agent's own package holds">
+                  <ComboBoxItem Content="No filter" Tag=""/>
+                  <ComboBoxItem Content="Has an MCP server" Tag="mcp"/>
+                  <ComboBoxItem Content="Has skills in its package" Tag="skills"/>
+                  <ComboBoxItem Content="Has declared tools" Tag="tools"/>
+                  <ComboBoxItem Content="Has none of these" Tag="none"/>
+                </ComboBox>
+              </StackPanel>
+              <StackPanel Grid.Row="2" Grid.Column="3" Style="{StaticResource Field}" Margin="0,12,16,0">
+                <TextBlock Text="Permissions" Style="{StaticResource FieldLabel}"/>
+                <ComboBox x:Name="PermBox" SelectedIndex="0" ToolTip="Scans the Entra permissions of every agent that has an identity (a few minutes the first time)">
+                  <ComboBoxItem Content="No filter" Tag=""/>
+                  <ComboBoxItem Content="Holds any Entra permission" Tag="any"/>
+                  <ComboBoxItem Content="Holds a Graph application permission" Tag="graphapp"/>
+                  <ComboBoxItem Content="Holds an MCP server permission" Tag="mcp"/>
+                </ComboBox>
+              </StackPanel>
+              <StackPanel Grid.Row="2" Grid.Column="4" Margin="0,12,0,0">
+                <TextBlock Text="Access" Style="{StaticResource FieldLabel}"/>
+                <ComboBox x:Name="AccessBox" SelectedIndex="0" ToolTip="Who each agent is available to. Narrowing it is a softer step than blocking.">
+                  <ComboBoxItem Content="No filter" Tag=""/>
+                  <ComboBoxItem Content="Open to everyone" Tag="allowedForAll"/>
+                  <ComboBoxItem Content="Restricted to some" Tag="allowedForSome"/>
+                  <ComboBoxItem Content="Available to nobody" Tag="allowedForNone"/>
+                </ComboBox>
+              </StackPanel>
             </Grid>
           </Border>
 
-          <!-- grid -->
-          <Border Grid.Row="2" Margin="24,8,24,0" Background="White" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8">
+          <!-- the agents: commands for the ticked agents, the table, and the selection -->
+          <Border Grid.Row="3" Style="{StaticResource Surface}" Margin="28,0,28,16">
             <Grid>
-              <DataGrid x:Name="Grid" AutoGenerateColumns="False" CanUserAddRows="False" CanUserDeleteRows="False" CanUserResizeRows="False"
-                        HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#F0F1F3" BorderThickness="0"
-                        Background="White" SelectionMode="Single" RowHeaderWidth="0" IsReadOnly="False" SelectionUnit="FullRow">
+              <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+              <Border Grid.Row="0" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Padding="8,6">
+                <DockPanel>
+                  <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="BtnExport" Style="{StaticResource BtnSubtle}" ToolTip="Save the agents shown as CSV or JSON.">
+                      <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource BtnIcon}" Text="&#xEDE1;"/><TextBlock Text="Export"/></StackPanel>
+                    </Button>
+                    <Button x:Name="BtnUndo" Style="{StaticResource BtnSubtle}" IsEnabled="False" ToolTip="Reverse the last change made in this window, from its log.">
+                      <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource BtnIcon}" Text="&#xE7A7;"/><TextBlock Text="Undo last run"/></StackPanel>
+                    </Button>
+                  </StackPanel>
+                  <WrapPanel VerticalAlignment="Center">
+                    <Button x:Name="BtnDetails" Style="{StaticResource BtnSubtle}" IsEnabled="False" ToolTip="Full record of the highlighted agent: sharing, tools, MCP servers, permissions, identity and usage. Double-click a row does the same.">
+                      <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource BtnIcon}" Text="&#xE946;"/><TextBlock Text="Details..."/></StackPanel>
+                    </Button>
+                    <Button x:Name="BtnAi" Style="{StaticResource BtnSubtle}" IsEnabled="False" ToolTip="Risky AI activity of the highlighted agent from the Purview audit log: jailbreak attempts, prompt injection, blocked tool calls.">
+                      <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource BtnIcon}" Text="&#xE9D9;"/><TextBlock Text="AI activity..."/></StackPanel>
+                    </Button>
+                    <Border Style="{StaticResource CmdSep}"/>
+                    <Button x:Name="BtnRestrict" Style="{StaticResource BtnSubtle}" IsEnabled="False" ToolTip="Narrow who can use the selected agents (nobody, their owner, named users and groups) or reopen them. A softer step than Block; the old scope is saved for Undo.">
+                      <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource BtnIcon}" Text="&#xE72E;"/><TextBlock Text="Restrict access..."/></StackPanel>
+                    </Button>
+                    <Button x:Name="BtnAssign" Style="{StaticResource BtnSubtle}" IsEnabled="False" ToolTip="Pick a new owner for the selected agents. Only shared agents can be reassigned; the button stays off until one is selected.">
+                      <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource BtnIcon}" Text="&#xE8FA;"/><TextBlock Text="Assign owner..."/></StackPanel>
+                    </Button>
+                    <Button x:Name="BtnApplyOwner" Style="{StaticResource BtnSubtle}" IsEnabled="False" ToolTip="Adds the suggested owner (or sponsor) to the ticked agents. Choose an Ownership filter first: Needs an owner, Missing an Entra sponsor, or Missing a sponsor or owner. Only rows that show a suggestion can be applied.">
+                      <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource BtnIcon}" Text="&#xE73E;"/><TextBlock Text="Apply suggested"/></StackPanel>
+                    </Button>
+                    <Button x:Name="BtnCompromise" Style="{StaticResource BtnSubtle}" IsEnabled="False" ToolTip="Entra actions for the selected agents' identities: confirm them as compromised (risk level High, which a Conditional Access policy that blocks high agent risk then enforces) or clear that flag (Security Administrator role), check Conditional Access, or revoke the sessions of their agent user accounts.">
+                      <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource BtnIcon}" Text="&#xEA18;"/><TextBlock Text="Entra risk"/><TextBlock Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" FontSize="9" Margin="8,1,0,0" VerticalAlignment="Center"/></StackPanel>
+                      <Button.ContextMenu>
+                        <ContextMenu>
+                          <MenuItem Header="Confirm as compromised..." ToolTip="Entra sets the risk level to High. Undo last run dismisses it."/>
+                          <MenuItem Header="Clear the compromised flag..." ToolTip="Dismiss the Entra risk of the selected agents. Entra shows them as dismissed afterwards."/>
+                          <MenuItem Header="Confirm as safe..." ToolTip="Tell Entra that the risk of the selected agents was a false alarm. This also removes the risk. Use it after you have checked the agents."/>
+                          <MenuItem Header="Check Conditional Access..." ToolTip="Read-only. Check whether a Conditional Access policy blocks each ticked agent at High agent risk, and which policies apply. With nothing ticked it checks every agent that has an Entra identity."/>
+                          <MenuItem Header="Revoke sessions..." ToolTip="End the sessions of the ticked agents' user accounts, so a block or a Conditional Access change applies at once instead of when their tokens expire. An agent identity's own tokens cannot be revoked. Cannot be undone, and needs nothing undone."/>
+                        </ContextMenu>
+                      </Button.ContextMenu>
+                    </Button>
+                    <Border Style="{StaticResource CmdSep}"/>
+                    <Button x:Name="BtnUnblock" Style="{StaticResource BtnSubtleGood}" IsEnabled="False" ToolTip="Make the ticked agents available again.">
+                      <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource BtnIcon}" Text="&#xE785;"/><TextBlock Text="Unblock selected" FontWeight="SemiBold"/></StackPanel>
+                    </Button>
+                    <Button x:Name="BtnBlock" Style="{StaticResource BtnSubtleDanger}" IsEnabled="False" ToolTip="Block the ticked agents in the catalog: nobody can use them until they are unblocked.">
+                      <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource BtnIcon}" Text="&#xE733;"/><TextBlock Text="Block selected" FontWeight="SemiBold"/></StackPanel>
+                    </Button>
+                  </WrapPanel>
+                </DockPanel>
+              </Border>
+
+              <DataGrid x:Name="Grid" Grid.Row="1" AutoGenerateColumns="False" CanUserAddRows="False" CanUserDeleteRows="False" CanUserResizeRows="False"
+                        HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="{DynamicResource GridLine}" BorderThickness="0"
+                        Background="{DynamicResource Card}" SelectionMode="Single" RowHeaderWidth="0" IsReadOnly="False" SelectionUnit="FullRow">
                 <DataGrid.Columns>
                   <DataGridTemplateColumn Width="46" SortMemberPath="Checked">
                     <DataGridTemplateColumn.Header><CheckBox x:Name="HeaderCheck" HorizontalAlignment="Center" ToolTip="Select or clear every visible row"/></DataGridTemplateColumn.Header>
@@ -7351,21 +9293,21 @@ $GuiXaml = @'
                       <CheckBox IsChecked="{Binding Checked, UpdateSourceTrigger=PropertyChanged}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </DataTemplate></DataGridTemplateColumn.CellTemplate>
                   </DataGridTemplateColumn>
-                  <DataGridTextColumn Header="Agent" Binding="{Binding Name}" Width="2*" IsReadOnly="True" ElementStyle="{StaticResource Cell}"/>
+                  <DataGridTextColumn Header="Agent" Binding="{Binding Name}" Width="2*" IsReadOnly="True" ElementStyle="{StaticResource Cell}" FontWeight="SemiBold"/>
                   <DataGridTemplateColumn Header="Status" Width="100" SortMemberPath="Status" IsReadOnly="True">
                     <DataGridTemplateColumn.CellTemplate><DataTemplate>
                       <Border>
                         <Border.Style>
                           <Style TargetType="Border" BasedOn="{StaticResource Pill}">
-                            <Setter Property="Background" Value="#DFF6DD"/>
-                            <Style.Triggers><DataTrigger Binding="{Binding IsBlocked}" Value="True"><Setter Property="Background" Value="#FDE7E9"/></DataTrigger></Style.Triggers>
+                            <Setter Property="Background" Value="{DynamicResource SuccessSoft}"/>
+                            <Style.Triggers><DataTrigger Binding="{Binding IsBlocked}" Value="True"><Setter Property="Background" Value="{DynamicResource DangerSoft}"/></DataTrigger></Style.Triggers>
                           </Style>
                         </Border.Style>
                         <TextBlock Text="{Binding Status}" FontWeight="SemiBold" FontSize="12">
                           <TextBlock.Style>
                             <Style TargetType="TextBlock">
-                              <Setter Property="Foreground" Value="#0B6A0B"/>
-                              <Style.Triggers><DataTrigger Binding="{Binding IsBlocked}" Value="True"><Setter Property="Foreground" Value="#A4262C"/></DataTrigger></Style.Triggers>
+                              <Setter Property="Foreground" Value="{DynamicResource SuccessText}"/>
+                              <Style.Triggers><DataTrigger Binding="{Binding IsBlocked}" Value="True"><Setter Property="Foreground" Value="{DynamicResource DangerText}"/></DataTrigger></Style.Triggers>
                             </Style>
                           </TextBlock.Style>
                         </TextBlock>
@@ -7378,6 +9320,8 @@ $GuiXaml = @'
                   <DataGridTextColumn Header="Owner" Binding="{Binding Owner}" Width="1.4*" IsReadOnly="True" ElementStyle="{StaticResource Cell}"/>
                   <DataGridTextColumn Header="Tools" Binding="{Binding ToolCount}" Width="62" SortMemberPath="ToolCountSort" IsReadOnly="True" Visibility="Collapsed"/>
                   <DataGridTextColumn Header="MCP servers" Binding="{Binding Mcp}" Width="1.3*" IsReadOnly="True" ElementStyle="{StaticResource Cell}" Visibility="Collapsed"/>
+                  <DataGridTextColumn Header="In its package" Binding="{Binding Holds}" Width="140" IsReadOnly="True" ElementStyle="{StaticResource Cell}" Visibility="Collapsed"/>
+                  <DataGridTextColumn Header="Tags" Binding="{Binding Tags}" Width="90" IsReadOnly="True" ElementStyle="{StaticResource Cell}" Visibility="Collapsed"/>
                   <DataGridTextColumn Header="Shared with" Binding="{Binding SharedCount}" Width="105" IsReadOnly="True" Visibility="Collapsed"/>
                   <DataGridTextColumn Header="Channels" Binding="{Binding Channels}" Width="1.2*" IsReadOnly="True" ElementStyle="{StaticResource Cell}" Visibility="Collapsed"/>
                   <DataGridTextColumn Header="Permissions held" Binding="{Binding PermNote}" Width="2*" IsReadOnly="True" ElementStyle="{StaticResource Cell}" Visibility="Collapsed"/>
@@ -7387,22 +9331,39 @@ $GuiXaml = @'
                   <DataGridTextColumn Header="Idle days" Binding="{Binding Idle}" Width="80" SortMemberPath="IdleSort" IsReadOnly="True"/>
                   <DataGridTemplateColumn Header="Risk" Width="110" SortMemberPath="RiskSort" IsReadOnly="True">
                     <DataGridTemplateColumn.CellTemplate><DataTemplate>
-                      <TextBlock Text="{Binding Risk}" FontWeight="SemiBold">
-                        <TextBlock.Style>
-                          <Style TargetType="TextBlock">
-                            <Setter Property="Foreground" Value="#1F2937"/>
+                      <Border>
+                        <Border.Style>
+                          <Style TargetType="Border" BasedOn="{StaticResource Pill}">
+                            <Setter Property="Background" Value="Transparent"/><Setter Property="Padding" Value="0,2"/>
                             <Style.Triggers>
-                              <DataTrigger Binding="{Binding Risk}" Value="High"><Setter Property="Foreground" Value="#A4262C"/></DataTrigger>
-                              <DataTrigger Binding="{Binding Risk}" Value="Medium"><Setter Property="Foreground" Value="#B45309"/></DataTrigger>
+                              <DataTrigger Binding="{Binding Risk}" Value="High"><Setter Property="Background" Value="{DynamicResource DangerSoft}"/><Setter Property="Padding" Value="10,2"/></DataTrigger>
+                              <DataTrigger Binding="{Binding Risk}" Value="Medium"><Setter Property="Background" Value="{DynamicResource WarningSoft}"/><Setter Property="Padding" Value="10,2"/></DataTrigger>
+                              <DataTrigger Binding="{Binding Risk}" Value="Low"><Setter Property="Background" Value="{DynamicResource AccentSoft}"/><Setter Property="Padding" Value="10,2"/></DataTrigger>
                             </Style.Triggers>
                           </Style>
-                        </TextBlock.Style>
-                      </TextBlock>
+                        </Border.Style>
+                        <TextBlock Text="{Binding Risk}" FontWeight="SemiBold" FontSize="12">
+                          <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                              <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+                              <Style.Triggers>
+                                <DataTrigger Binding="{Binding Risk}" Value="High"><Setter Property="Foreground" Value="{DynamicResource DangerText}"/></DataTrigger>
+                                <DataTrigger Binding="{Binding Risk}" Value="Medium"><Setter Property="Foreground" Value="{DynamicResource Warning}"/></DataTrigger>
+                                <DataTrigger Binding="{Binding Risk}" Value="Low"><Setter Property="Foreground" Value="{DynamicResource AccentDark}"/></DataTrigger>
+                              </Style.Triggers>
+                            </Style>
+                          </TextBlock.Style>
+                        </TextBlock>
+                      </Border>
                     </DataTemplate></DataGridTemplateColumn.CellTemplate>
                   </DataGridTemplateColumn>
                   <DataGridTextColumn Header="Alerts" Binding="{Binding Alerts}" Width="62" SortMemberPath="AlertsSort" IsReadOnly="True"/>
                   <DataGridTextColumn Header="Detections" Binding="{Binding Detections}" Width="90" SortMemberPath="DetectionsSort" IsReadOnly="True"/>
                   <DataGridTextColumn Header="Why" Binding="{Binding Why}" Width="2*" IsReadOnly="True" ElementStyle="{StaticResource Cell}"/>
+                  <DataGridTextColumn Header="Risk level" Binding="{Binding RiskLevel}" Width="100" SortMemberPath="RiskLevelSort" IsReadOnly="True" ElementStyle="{StaticResource RiskLevelCell}" Visibility="Collapsed"/>
+                  <DataGridTextColumn Header="Exposure" Binding="{Binding Exposure}" Width="90" SortMemberPath="ExposureSort" IsReadOnly="True" ElementStyle="{StaticResource Cell}" Visibility="Collapsed"/>
+                  <DataGridTextColumn Header="Blast radius" Binding="{Binding BlastRadius}" Width="100" SortMemberPath="BlastRadiusSort" IsReadOnly="True" ElementStyle="{StaticResource Cell}" Visibility="Collapsed"/>
+                  <DataGridTextColumn Header="Runtime" Binding="{Binding Runtime}" Width="90" SortMemberPath="RuntimeSort" IsReadOnly="True" ElementStyle="{StaticResource Cell}" Visibility="Collapsed"/>
                   <DataGridTextColumn Header="Risk indicators" Binding="{Binding Indicators}" Width="2*" SortMemberPath="IndicatorsSort" IsReadOnly="True" ElementStyle="{StaticResource Cell}" Visibility="Collapsed"/>
                   <DataGridTextColumn Header="Entra risk" Binding="{Binding EntraRisk}" Width="2*" SortMemberPath="EntraRiskSort" IsReadOnly="True" ElementStyle="{StaticResource Cell}" Visibility="Collapsed"/>
                   <DataGridTextColumn Header="Available to" Binding="{Binding Availability}" Width="150" IsReadOnly="True" Visibility="Collapsed" ElementStyle="{StaticResource Cell}"/>
@@ -7410,47 +9371,21 @@ $GuiXaml = @'
                   <DataGridTextColumn Header="Ownership note" Binding="{Binding OwnerNote}" Width="1.5*" IsReadOnly="True" ElementStyle="{StaticResource Cell}"/>
                 </DataGrid.Columns>
               </DataGrid>
-              <StackPanel x:Name="EmptyNote" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed">
-                <TextBlock x:Name="EmptyText" Foreground="{StaticResource Muted}" FontSize="14" HorizontalAlignment="Center"/>
+              <StackPanel x:Name="EmptyNote" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed">
+                <TextBlock Text="&#xE721;" FontFamily="{StaticResource Icons}" FontSize="28" Foreground="{DynamicResource Subtle}" HorizontalAlignment="Center" Margin="0,0,0,10"/>
+                <TextBlock x:Name="EmptyText" Foreground="{DynamicResource Muted}" FontSize="14" HorizontalAlignment="Center"/>
               </StackPanel>
-            </Grid>
-          </Border>
 
-          <!-- action bar: inspect and export on the first row, changes on the second -->
-          <Border Grid.Row="3" Background="White" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="24,12" Margin="0,12,0,0">
-            <Grid>
-              <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-              <StackPanel Grid.Row="0" Orientation="Horizontal" VerticalAlignment="Center">
-                <TextBlock x:Name="SelectedText" FontWeight="SemiBold" VerticalAlignment="Center" MinWidth="110"/>
-                <Button x:Name="BtnSelectVisible" Content="Select visible" Style="{StaticResource BtnLink}" Margin="12,0,0,0"/>
-                <Button x:Name="BtnClearSel" Content="Clear selection" Style="{StaticResource BtnLink}" Margin="6,0,0,0"/>
-              </StackPanel>
-              <StackPanel Grid.Row="0" Orientation="Horizontal" HorizontalAlignment="Right">
-                <Button x:Name="BtnDetails" Content="Details..." Style="{StaticResource Btn}" Padding="12,8" Margin="0,0,8,0" IsEnabled="False" ToolTip="Full record of the highlighted agent: sharing, tools, MCP servers, permissions, identity and usage. Double-click a row does the same."/>
-                <Button x:Name="BtnAi" Content="AI activity..." Style="{StaticResource Btn}" Padding="12,8" Margin="0,0,8,0" IsEnabled="False" ToolTip="Risky AI activity of the highlighted agent from the Purview audit log: jailbreak attempts, prompt injection, blocked tool calls."/>
-                <Button x:Name="BtnExport" Content="Export" Style="{StaticResource Btn}" Padding="12,8" Margin="0,0,8,0"/>
-                <Button x:Name="BtnUndo" Content="Undo last run" Style="{StaticResource Btn}" Padding="12,8" IsEnabled="False"/>
-              </StackPanel>
-              <StackPanel Grid.Row="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,10,0,0">
-                <Button x:Name="BtnApplyOwner" Content="Apply suggested" Style="{StaticResource Btn}" Margin="0,0,8,0" IsEnabled="False" ToolTip="Adds the suggested owner (or sponsor) to the ticked agents. Choose an Ownership filter first: Needs an owner, Missing an Entra sponsor, or Missing a sponsor or owner. Only rows that show a suggestion can be applied."/>
-                <Button x:Name="BtnRestrict" Content="Restrict access..." Style="{StaticResource Btn}" Margin="0,0,8,0" IsEnabled="False" ToolTip="Narrow who can use the selected agents (nobody, their owner, named users and groups) or reopen them. A softer step than Block; the old scope is saved for Undo."/>
-                <Button x:Name="BtnAssign" Content="Assign owner..." Style="{StaticResource Btn}" Margin="0,0,8,0" IsEnabled="False" ToolTip="Pick a new owner for the selected agents. Only shared agents can be reassigned; the button stays off until one is selected."/>
-                <Button x:Name="BtnCompromise" Content="Entra risk &#9662;" Style="{StaticResource Btn}" IsEnabled="False" ToolTip="Entra actions for the selected agents' identities: confirm them as compromised (risk level High, which a Conditional Access policy that blocks high agent risk then enforces) or clear that flag (Security Administrator role), check Conditional Access, or revoke the sessions of their agent user accounts.">
-                  <Button.ContextMenu>
-                    <ContextMenu>
-                      <MenuItem Header="Confirm as compromised..." ToolTip="Entra sets the risk level to High. Undo last run dismisses it."/>
-                      <MenuItem Header="Clear the compromised flag..." ToolTip="Dismiss the Entra risk of the selected agents. Entra shows them as dismissed afterwards."/>
-                      <MenuItem Header="Check Conditional Access..." ToolTip="Read-only. Check whether a Conditional Access policy blocks each ticked agent at High agent risk, and which policies apply. With nothing ticked it checks every agent that has an Entra identity."/>
-                      <MenuItem Header="Revoke sessions..." ToolTip="End the sessions of the ticked agents' user accounts, so a block or a Conditional Access change applies at once instead of when their tokens expire. An agent identity's own tokens cannot be revoked. Cannot be undone, and needs nothing undone."/>
-                    </ContextMenu>
-                  </Button.ContextMenu>
-                </Button>
-              </StackPanel>
-              <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
-                <CheckBox x:Name="IdentityBox" Content="Verify identity state" VerticalAlignment="Center" Margin="0,0,14,0" ToolTip="Checks that the agent's Entra identity ends up disabled after a block (enabled after an unblock). The platform normally does this itself within seconds; the tool only forces it if that did not happen."/>
-                <Button x:Name="BtnUnblock" Content="Unblock selected" Style="{StaticResource BtnGood}" Margin="0,0,10,0" MinWidth="150" IsEnabled="False"/>
-                <Button x:Name="BtnBlock" Content="Block selected" Style="{StaticResource BtnDanger}" MinWidth="150" IsEnabled="False"/>
-              </StackPanel>
+              <Border Grid.Row="2" Background="{DynamicResource SurfaceAlt}" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0" CornerRadius="0,0,8,8" Padding="14,6">
+                <DockPanel>
+                  <CheckBox x:Name="IdentityBox" DockPanel.Dock="Right" Content="Verify identity state" VerticalAlignment="Center" ToolTip="Checks that the agent's Entra identity ends up disabled after a block (enabled after an unblock). The platform normally does this itself within seconds; the tool only forces it if that did not happen."/>
+                  <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock x:Name="SelectedText" FontWeight="SemiBold" Foreground="{DynamicResource Ink}" VerticalAlignment="Center" MinWidth="100"/>
+                    <Button x:Name="BtnSelectVisible" Content="Select visible" Style="{StaticResource BtnLink}" Margin="10,0,0,0"/>
+                    <Button x:Name="BtnClearSel" Content="Clear selection" Style="{StaticResource BtnLink}" Margin="4,0,0,0"/>
+                  </StackPanel>
+                </DockPanel>
+              </Border>
             </Grid>
           </Border>
 
@@ -7459,8 +9394,11 @@ $GuiXaml = @'
     </Grid>
 
     <!-- status -->
-    <Border Grid.Row="2" Background="#F9FAFB" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="24,7">
-      <TextBlock x:Name="Status" Foreground="{StaticResource Muted}" FontSize="12" TextTrimming="CharacterEllipsis"/>
+    <Border Grid.Row="2" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0" Padding="16,6">
+      <DockPanel>
+        <TextBlock Text="&#xE946;" FontFamily="{StaticResource Icons}" FontSize="12" Foreground="{DynamicResource Subtle}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+        <TextBlock x:Name="Status" Foreground="{DynamicResource Muted}" FontSize="12" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+      </DockPanel>
     </Border>
   </Grid>
 </Window>
@@ -7469,14 +9407,17 @@ $GuiXaml = @'
 # Row model with change notification so checkboxes, status pills and analysis columns update live.
 if (-not ('AgentRow' -as [type])) {
     $notifyProps = 'Checked:bool', 'IsBlocked:bool', 'LastActivity:string', 'Idle:string', 'IdleSort:int',
-                   'Risk:string', 'RiskSort:int', 'Alerts:string', 'AlertsSort:int', 'Detections:string', 'DetectionsSort:int', 'Why:string', 'PermNote:string', 'Kind:string', 'ToolCount:string', 'ToolCountSort:int', 'Mcp:string', 'ToolsText:string', 'SharedCount:string', 'Channels:string', 'Owner:string', 'Suggested:string', 'OwnerNote:string', 'BlockedFor:string', 'BlockedForSort:int', 'Availability:string',
-                   'Indicators:string', 'IndicatorsSort:int', 'EntraRisk:string', 'EntraRiskSort:int'
+                   'Risk:string', 'RiskSort:int', 'Alerts:string', 'AlertsSort:int', 'Detections:string', 'DetectionsSort:int', 'Why:string', 'PermNote:string', 'Kind:string', 'ToolCount:string', 'ToolCountSort:int', 'Mcp:string', 'ToolsText:string', 'Holds:string', 'Tags:string', 'SharedCount:string', 'Channels:string', 'Owner:string', 'Suggested:string', 'OwnerNote:string', 'BlockedFor:string', 'BlockedForSort:int', 'Availability:string',
+                   'Indicators:string', 'IndicatorsSort:int', 'EntraRisk:string', 'EntraRiskSort:int', 'RiskLevel:string', 'RiskLevelSort:int',
+                   'Exposure:string', 'ExposureSort:int', 'BlastRadius:string', 'BlastRadiusSort:int', 'Runtime:string', 'RuntimeSort:int'
     $props = foreach ($np in $notifyProps) {
         $n, $t = $np -split ':'
         "private $t _$n; public $t $n { get { return _$n; } set { if (_$n == value) return; _$n = value; Notify(`"$n`"); $(if ($n -eq 'IsBlocked') { 'Notify("Status");' }) } }"
     }
-    Add-Type -ReferencedAssemblies System.ObjectModel -TypeDefinition @"
+    Add-Type -ReferencedAssemblies System.ObjectModel, System.Runtime.InteropServices -TypeDefinition @"
+using System;
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 public class AgentRow : INotifyPropertyChanged {
     public event PropertyChangedEventHandler PropertyChanged;
     private void Notify(string p) { if (PropertyChanged != null) PropertyChanged(this, new PropertyChangedEventArgs(p)); }
@@ -7490,6 +9431,11 @@ public class AgentRow : INotifyPropertyChanged {
     public object Package { get; set; }
     $($props -join "`n    ")
 }
+public static class ConsoleTitleBar {
+    [DllImport("dwmapi.dll"), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+    public static void SetDark(IntPtr window, bool dark) { int on = dark ? 1 : 0; DwmSetWindowAttribute(window, 20, ref on, sizeof(int)); }
+}
 "@
 }
 
@@ -7497,23 +9443,31 @@ $ConfirmXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Confirm the action" Width="500" SizeToContent="Height" ResizeMode="NoResize" ShowInTaskbar="False"
-        WindowStartupLocation="CenterOwner" Background="White" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource Card}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <Grid Margin="28,24,28,22">
-    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <StackPanel Orientation="Horizontal">
-      <Border x:Name="Badge" Width="40" Height="40" CornerRadius="20" Background="#FDE7E9">
-        <TextBlock x:Name="BadgeText" Text="!" FontSize="22" FontWeight="Bold" Foreground="#C42B1C" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      <Border x:Name="Badge" Width="40" Height="40" CornerRadius="20" Background="{DynamicResource DangerSoft}">
+        <TextBlock x:Name="BadgeText" Text="!" FontSize="22" FontWeight="Bold" Foreground="{DynamicResource Danger}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
       </Border>
       <StackPanel Margin="14,0,0,0" VerticalAlignment="Center">
-        <TextBlock Text="Confirm the action" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
-        <TextBlock x:Name="Message" Foreground="#4B5563" Margin="0,2,0,0" TextWrapping="Wrap"/>
+        <TextBlock Text="Confirm the action" Style="{StaticResource DialogTitle}"/>
+        <TextBlock x:Name="Message" Foreground="{DynamicResource Muted}" Margin="0,2,0,0" TextWrapping="Wrap"/>
       </StackPanel>
     </StackPanel>
-    <Border Grid.Row="1" Margin="0,18,0,0" BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="8" Background="#F9FAFB">
+    <Border Grid.Row="1" Margin="0,18,0,0" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="8" Background="{DynamicResource SurfaceAlt}">
       <ListBox x:Name="Names" MaxHeight="190" BorderThickness="0" Background="Transparent" Padding="6,4"/>
     </Border>
-    <TextBlock Grid.Row="2" Text="You can reverse this with the opposite action or Undo last run." Foreground="#6B7280" FontSize="12" Margin="0,12,0,0"/>
-    <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,22,0,0">
+    <StackPanel Grid.Row="2" Margin="0,16,0,0">
+      <CheckBox x:Name="NotifyBox" Content="Email the owners and sponsors" ToolTip="After the change, each owner and sponsor gets one email about their agents, from your own mailbox. An email cannot be taken back."/>
+      <StackPanel x:Name="NotifyPanel" Visibility="Collapsed" Margin="24,8,0,0">
+        <TextBlock x:Name="NotifyNote" Foreground="{DynamicResource Muted}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,10"/>
+        <TextBlock Text="Reason to include (optional)" Style="{StaticResource FieldLabel}"/>
+        <TextBox x:Name="NotifyReasonBox" MaxLength="500" Padding="8,6" BorderBrush="{DynamicResource LineStrong}" TextWrapping="Wrap" MaxHeight="80" VerticalScrollBarVisibility="Auto"/>
+      </StackPanel>
+    </StackPanel>
+    <TextBlock Grid.Row="3" Text="You can reverse this with the opposite action or Undo last run." Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,12,0,0"/>
+    <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,22,0,0">
       <Button x:Name="BtnCancel" Content="Cancel" Style="{DynamicResource Btn}" IsCancel="True" IsDefault="True" MinWidth="100" Margin="0,0,10,0"/>
       <Button x:Name="BtnOk" Style="{DynamicResource BtnDanger}" MinWidth="160"/>
     </StackPanel>
@@ -7521,9 +9475,20 @@ $ConfirmXaml = @'
 </Window>
 '@
 
+# Show who would be emailed once the box is ticked; the owners and sponsors are read the first time only.
+function Update-ConfirmNotify {
+    param([System.Windows.Window]$Window)
+    $on = [bool]$Window.FindName('NotifyBox').IsChecked
+    $Window.FindName('NotifyPanel').Visibility = if ($on) { 'Visible' } else { 'Collapsed' }
+    $note = $Window.FindName('NotifyNote')
+    if (-not $on -or $note.Text) { return }
+    & (New-UiPump $note $Window.Dispatcher) 'Reading the owners and sponsors...'
+    $note.Text = try { Format-NotifyPlan (Get-NotifyPlan -Packages $Window.Tag) } catch { "The owners and sponsors could not be read: $($_.Exception.Message)" }
+}
+
 function New-ConfirmDialog {
     param([object[]]$Rows, [string]$Verb, [System.Windows.Window]$Owner)
-    $d = [Windows.Markup.XamlReader]::Parse($ConfirmXaml)
+    $d = (New-XamlWindow $ConfirmXaml)
     if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
     $count = @($Rows).Count
     $noun = if ($count -eq 1) { 'agent' } else { 'agents' }
@@ -7539,12 +9504,15 @@ function New-ConfirmDialog {
         [void]$names.Items.Add($label)
     }
     if ($count -gt 50) { [void]$names.Items.Add("... and $($count - 50) more") }
-    $ok = $d.FindName('BtnOk'); $ok.Content = "$Verb $count $noun"
+    $ok = $d.FindName('BtnOk'); $ok.Content = "$($Verb.Substring(0, 1).ToUpperInvariant())$($Verb.Substring(1)) $count $noun"
     if ($Verb -eq 'Unblock') {
         $ok.SetResourceReference([Windows.Controls.Control]::StyleProperty, 'BtnGood')
-        $d.FindName('Badge').Background = '#DFF6DD'; $d.FindName('BadgeText').Foreground = '#0B6A0B'; $d.FindName('BadgeText').Text = 'i'
+        $d.FindName('Badge').SetResourceReference([Windows.Controls.Border]::BackgroundProperty, 'SuccessSoft')
+        $d.FindName('BadgeText').SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'SuccessText'); $d.FindName('BadgeText').Text = 'i'
     }
+    $d.Tag = @($Rows | ForEach-Object { $_.Package })
     $script:confirmDialog = $d
+    $d.FindName('NotifyBox').Add_Click({ Update-ConfirmNotify $script:confirmDialog })
     $ok.Add_Click({ $script:confirmDialog.DialogResult = $true })
     $d
 }
@@ -7553,44 +9521,57 @@ $RestrictXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Restrict access" Width="580" SizeToContent="Height" ResizeMode="NoResize" ShowInTaskbar="False"
-        WindowStartupLocation="CenterOwner" Background="White" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource Card}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <StackPanel Margin="28,24,28,22">
-    <TextBlock Text="Restrict who can use the selected agents" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
-    <TextBlock x:Name="Info" Foreground="#4B5563" Margin="0,4,0,10" TextWrapping="Wrap"/>
-    <Border BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="8" Background="#F9FAFB" Margin="0,0,0,16">
+    <TextBlock x:Name="Heading" Text="Restrict who can use the selected agents" Style="{StaticResource DialogTitle}"/>
+    <TextBlock x:Name="Info" Foreground="{DynamicResource Muted}" Margin="0,4,0,10" TextWrapping="Wrap"/>
+    <Border BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="8" Background="{DynamicResource SurfaceAlt}" Margin="0,0,0,16">
       <ListBox x:Name="Names" MaxHeight="96" BorderThickness="0" Background="Transparent" Padding="6,4" ScrollViewer.HorizontalScrollBarVisibility="Disabled" ToolTip="The selected agents and who they are available to and deployed to now. This list is only for review.">
         <ListBox.ItemContainerStyle><Style TargetType="ListBoxItem"><Setter Property="Focusable" Value="False"/><Setter Property="IsHitTestVisible" Value="False"/></Style></ListBox.ItemContainerStyle>
         <ListBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap"/></DataTemplate></ListBox.ItemTemplate>
       </ListBox>
     </Border>
-    <RadioButton GroupName="scope" IsChecked="True" Margin="0,0,0,8" Content="Nobody: the agent stays in the catalog, no one can use it"/>
+    <StackPanel x:Name="TemplatePanel" Visibility="Collapsed" Margin="0,0,0,16">
+      <TextBlock Text="Policy template" Style="{StaticResource FieldLabel}"/>
+      <ComboBox x:Name="TemplateBox" DisplayMemberPath="Name" ToolTip="The policies Microsoft applies to the agent when it is approved. Templates are made in the Microsoft 365 admin center."/>
+      <TextBlock x:Name="TemplateAbout" Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,6,0,0" TextWrapping="Wrap"/>
+    </StackPanel>
+    <StackPanel x:Name="AudiencePanel">
+    <RadioButton x:Name="OptNone" GroupName="scope" IsChecked="True" Margin="0,0,0,8" Content="Nobody: the agent stays in the catalog, no one can use it"/>
     <RadioButton x:Name="OptOwner" GroupName="scope" Margin="0,0,0,8" Content="Its owner only"/>
     <RadioButton x:Name="OptUsers" GroupName="scope" Margin="0,0,0,6" Content="These users and groups, picked from Entra"/>
     <StackPanel Margin="22,0,0,8" IsEnabled="{Binding IsChecked, ElementName=OptUsers}">
       <DockPanel>
-        <Border DockPanel.Dock="Right" Background="#E5E7EB" CornerRadius="7" Padding="1" Margin="8,0,0,0" VerticalAlignment="Center">
+        <Border DockPanel.Dock="Right" Background="{DynamicResource SegFill}" CornerRadius="7" Padding="1" Margin="8,0,0,0" VerticalAlignment="Center">
           <StackPanel Orientation="Horizontal">
             <RadioButton x:Name="KindUsers" Content="Users" GroupName="kind" IsChecked="True" Style="{DynamicResource Seg}" ToolTip="Search people"/>
             <RadioButton x:Name="KindGroups" Content="Groups" GroupName="kind" Style="{DynamicResource Seg}" ToolTip="Search groups (asks for group read access the first time)"/>
           </StackPanel>
         </Border>
         <Grid>
-          <TextBox x:Name="PickSearch" Padding="8,6" BorderBrush="#D1D5DB"/>
-          <TextBlock x:Name="PickHint" Text="Search the directory by name or email" Foreground="#9CA3AF" IsHitTestVisible="False" Margin="10,0,0,0" VerticalAlignment="Center"/>
+          <TextBox x:Name="PickSearch" Padding="8,6" BorderBrush="{DynamicResource LineStrong}"/>
+          <TextBlock x:Name="PickHint" Text="Search the directory by name or email" Foreground="{DynamicResource Subtle}" IsHitTestVisible="False" Margin="10,0,0,0" VerticalAlignment="Center"/>
         </Grid>
       </DockPanel>
-      <Border BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="6" Margin="0,6,0,0" Background="#F9FAFB">
+      <Border BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="6" Margin="0,6,0,0" Background="{DynamicResource SurfaceAlt}">
         <ListBox x:Name="PickResults" Height="104" BorderThickness="0" Background="Transparent" Padding="2" ToolTip="Double-click to add"/>
       </Border>
-      <TextBlock Text="Selected (double-click to remove)" Foreground="#4B5563" FontSize="12" Margin="0,8,0,3"/>
-      <Border BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="6" Background="White">
+      <TextBlock Text="Selected (double-click to remove)" Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,8,0,3"/>
+      <Border BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="6" Background="{DynamicResource Card}">
         <ListBox x:Name="PickChosen" Height="64" BorderThickness="0" Background="Transparent" Padding="2"/>
       </Border>
     </StackPanel>
     <RadioButton x:Name="OptAll" GroupName="scope" Margin="0,0,0,12" Content="Everyone (reopen the agent)"/>
+    </StackPanel>
+    <StackPanel x:Name="CommentPanel" Visibility="Collapsed">
+      <TextBlock Text="Comment for the requester (optional)" Style="{StaticResource FieldLabel}"/>
+      <TextBox x:Name="CommentBox" Padding="8,6" MaxLength="500" TextWrapping="Wrap" MinHeight="54" BorderBrush="{DynamicResource LineStrong}"/>
+    </StackPanel>
+    <StackPanel x:Name="DeployPanel">
     <CheckBox x:Name="Deploy" Margin="0,0,0,4" Content="Also apply this choice to deployment" ToolTip="Deployment is the set of people the agent is installed for; availability is the set who may use it."/>
-    <TextBlock Margin="22,0,0,0" Foreground="#6B7280" FontSize="12" TextWrapping="Wrap" Text="Deployment follows the choice above: nobody, the same users and groups, or everyone. Leave it unticked to change only who can use the agent."/>
-    <TextBlock x:Name="Note" Foreground="#6B7280" FontSize="12" Margin="0,10,0,0" TextWrapping="Wrap" Text="Reverse this with Undo last run, or by choosing Everyone."/>
+    <TextBlock Margin="22,0,0,0" Foreground="{DynamicResource Muted}" FontSize="12" TextWrapping="Wrap" Text="Deployment follows the choice above: nobody, the same users and groups, or everyone. Leave it unticked to change only who can use the agent."/>
+    </StackPanel>
+    <TextBlock x:Name="Note" Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,10,0,0" TextWrapping="Wrap" Text="Reverse this with Undo last run, or by choosing Everyone."/>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
       <Button x:Name="BtnCancel" Content="Cancel" Style="{DynamicResource Btn}" IsCancel="True" MinWidth="100" Margin="0,0,10,0"/>
       <Button x:Name="BtnOk" Content="Apply" Style="{DynamicResource BtnAccent}" MinWidth="120"/>
@@ -7617,7 +9598,7 @@ function Find-DirectoryGroups {
 # Build the restrict dialog (not shown yet). The users and groups come from a searchable list over the directory.
 function New-RestrictDialog {
     param([object[]]$Rows, [System.Windows.Window]$Owner)
-    $d = [Windows.Markup.XamlReader]::Parse($RestrictXaml)
+    $d = (New-XamlWindow $RestrictXaml)
     if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
     $count = @($Rows).Count
     $d.FindName('Info').Text = "$count agent$(if ($count -ne 1) { 's' }) selected. The scope they have now is saved first, so Undo last run puts it back."
@@ -7643,7 +9624,7 @@ function New-RestrictDialog {
     $p.Run = {
         $q = $script:restrictPicker
         $kind = & $q.Kind
-        $q.Note.Text = 'Searching...'
+        $q.Note.Text = 'Searching...'; $q.Note.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'Muted')
         try {
             if ($kind -eq 'group' -and -not (Test-GraphScope 'Group.Read.All')) {
                 $q.Note.Text = 'Granting group read access: finish the sign-in window...'
@@ -7690,9 +9671,11 @@ function New-RestrictDialog {
                 if (-not $entities.Count) { throw 'Pick at least one user or group: search, then double-click a result.' }
             }
             elseif ($dlg.FindName('OptAll').IsChecked) { $to = 'All' }
-            $script:restrictResult = @{ To = $to; OwnerOnly = $ownerOnly; Entities = $entities; Deploy = [bool]$dlg.FindName('Deploy').IsChecked }
+            $picked = $dlg.FindName('TemplateBox').SelectedItem
+            if ($dlg.FindName('TemplatePanel').Visibility -eq 'Visible' -and -not $picked) { throw 'Choose a policy template.' }
+            $script:restrictResult = @{ To = $to; OwnerOnly = $ownerOnly; Entities = $entities; Deploy = [bool]$dlg.FindName('Deploy').IsChecked; Template = $picked; Comment = $dlg.FindName('CommentBox').Text.Trim() }
             $dlg.DialogResult = $true
-        } catch { $note.Text = $_.Exception.Message; $note.Foreground = '#B91C1C' }
+        } catch { $note.Text = $_.Exception.Message; $note.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'DangerText') }
     })
     $d
 }
@@ -7704,17 +9687,53 @@ function Read-RestrictChoice {
     if ($d.ShowDialog()) { $script:restrictResult } else { $null }
 }
 
+# The same dialog for a request: approving one to publish, update or activate an agent needs a policy template and an audience;
+# rejecting one, or approving a person's access, needs neither. No template is chosen in advance, because each applies other policies.
+function New-RequestDialog {
+    param([object[]]$Requests, [ValidateSet('approve', 'reject')][string]$Decision, [object[]]$Templates = @(), [System.Windows.Window]$Owner)
+    $d = New-RestrictDialog -Rows @() -Owner $Owner
+    $approve = $Decision -eq 'approve'; $count = @($Requests).Count
+    $scoped = $approve -and @($Requests | Where-Object { $_.Kind -ne 'access' }).Count -gt 0
+    $d.Title = if ($approve) { 'Approve requests' } else { 'Reject requests' }
+    $d.FindName('Heading').Text = '{0} {1} request{2}' -f $(if ($approve) { 'Approve' } else { 'Reject' }), $count, $(if ($count -ne 1) { 's' })
+    $d.FindName('Info').Text = if (-not $approve) { 'The agents are not published or updated. The requester can ask again.' }
+                               elseif ($scoped) { 'The agents get the policy template and are open to the people you choose here.' } else { 'The people who asked get access to the agent.' }
+    $names = $d.FindName('Names'); $names.ToolTip = 'The requests this answers. This list is only for reading.'
+    foreach ($r in @($Requests) | Select-Object -First 40) { [void]$names.Items.Add(('{0}    ({1}, version {2}{3})' -f $r.Name, $r.Request, $r.Version, $(if ($r.RequestedBy) { ", by $($r.RequestedBy)" } else { '' }))) }
+    if ($count -gt 40) { [void]$names.Items.Add("... and $($count - 40) more") }
+    $d.FindName('DeployPanel').Visibility = 'Collapsed'; $d.FindName('OptOwner').Visibility = 'Collapsed'
+    $d.FindName('CommentPanel').Visibility = 'Visible'
+    $d.FindName('AudiencePanel').Visibility = if ($scoped) { 'Visible' } else { 'Collapsed' }
+    $d.FindName('OptNone').Content = 'Nobody yet'; $d.FindName('OptAll').Content = 'Everyone'
+    if ($scoped) {
+        $d.FindName('TemplatePanel').Visibility = 'Visible'
+        $d.FindName('TemplateBox').ItemsSource = @($Templates)
+        $d.FindName('TemplateBox').Add_SelectionChanged({ $w = $script:restrictPicker.Window; $t = $w.FindName('TemplateBox').SelectedItem; $w.FindName('TemplateAbout').Text = if ($t -and $t.Description -ne $t.Name) { $t.Description } else { '' } })
+    }
+    $d.FindName('Note').Text = if ($approve) { 'An approval cannot be undone here. To stop an approved agent, block it or restrict who can use it.' } else { 'A rejection cannot be undone here.' }
+    $ok = $d.FindName('BtnOk'); $ok.Content = if ($approve) { 'Approve' } else { 'Reject' }
+    if (-not $approve) { $ok.SetResourceReference([Windows.FrameworkElement]::StyleProperty, 'BtnDanger') }
+    $d
+}
+
+# Ask how to answer the requests. Returns @{ To; Entities; Template; Comment }, or $null when cancelled.
+function Read-RequestChoice {
+    param([object[]]$Requests, [string]$Decision, [object[]]$Templates, [System.Windows.Window]$Owner)
+    $d = New-RequestDialog -Requests $Requests -Decision $Decision -Templates $Templates -Owner $Owner
+    if ($d.ShowDialog()) { $script:restrictResult } else { $null }
+}
+
 $OwnerPromptXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Assign owner" Width="540" SizeToContent="Height" ResizeMode="NoResize" ShowInTaskbar="False"
-        WindowStartupLocation="CenterOwner" Background="White" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource Card}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <StackPanel Margin="28,24,28,22">
-    <TextBlock Text="Assign owner" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
-    <TextBlock x:Name="Info" Foreground="#4B5563" Margin="0,4,0,14" TextWrapping="Wrap"/>
+    <TextBlock Text="Assign owner" Style="{StaticResource DialogTitle}"/>
+    <TextBlock x:Name="Info" Foreground="{DynamicResource Muted}" Margin="0,4,0,14" TextWrapping="Wrap"/>
     <Grid>
-      <TextBox x:Name="Search" Padding="10,8" BorderBrush="#D1D5DB" FontSize="14"/>
-      <TextBlock Text="Search by name or email" Foreground="#9CA3AF" IsHitTestVisible="False" Margin="12,0,0,0" VerticalAlignment="Center" FontSize="14">
+      <TextBox x:Name="Search" Padding="10,8" BorderBrush="{DynamicResource LineStrong}" FontSize="14"/>
+      <TextBlock Text="Search by name or email" Foreground="{DynamicResource Subtle}" IsHitTestVisible="False" Margin="12,0,0,0" VerticalAlignment="Center" FontSize="14">
         <TextBlock.Style>
           <Style TargetType="TextBlock">
             <Setter Property="Visibility" Value="Collapsed"/>
@@ -7723,10 +9742,10 @@ $OwnerPromptXaml = @'
         </TextBlock.Style>
       </TextBlock>
     </Grid>
-    <Border BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="8" Margin="0,10,0,0" Background="#F9FAFB">
+    <Border BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="8" Margin="0,10,0,0" Background="{DynamicResource SurfaceAlt}">
       <ListBox x:Name="Users" Height="230" BorderThickness="0" Background="Transparent" Padding="4" HorizontalContentAlignment="Stretch"/>
     </Border>
-    <TextBlock x:Name="Note" Foreground="#6B7280" FontSize="12" Margin="0,8,0,0" TextWrapping="Wrap"/>
+    <TextBlock x:Name="Note" Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,8,0,0" TextWrapping="Wrap"/>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
       <Button x:Name="BtnCancel" Content="Cancel" Style="{DynamicResource Btn}" IsCancel="True" MinWidth="100" Margin="0,0,10,0"/>
       <Button x:Name="BtnOk" Content="Assign" Style="{DynamicResource BtnAccent}" IsDefault="True" MinWidth="120" IsEnabled="False"/>
@@ -7753,7 +9772,7 @@ function Find-DirectoryUsers {
 # Build the owner picker window: type to search Entra, pick a person, Assign.
 function New-OwnerPicker {
     param([int]$Count, [System.Windows.Window]$Owner)
-    $d = [Windows.Markup.XamlReader]::Parse($OwnerPromptXaml)
+    $d = (New-XamlWindow $OwnerPromptXaml)
     if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
     $d.FindName('Info').Text = "The selected $Count agent(s) will be assigned to the person you pick."
     $script:picker = @{ Window = $d; Search = $d.FindName('Search'); List = $d.FindName('Users'); Ok = $d.FindName('BtnOk'); Note = $d.FindName('Note'); Chosen = $null }
@@ -7808,43 +9827,37 @@ $DetailXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Agent details" Width="1040" Height="700" MinWidth="760" MinHeight="480" ShowInTaskbar="False"
-        WindowStartupLocation="CenterOwner" Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource Canvas}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <Window.Resources>
     <Style TargetType="TabItem">
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="TabItem">
-            <Border x:Name="bd" Padding="12,9" Margin="0,0,2,0" Background="Transparent" BorderBrush="Transparent" BorderThickness="0,0,0,2" Cursor="Hand" TextElement.Foreground="#4B5563" TextElement.FontWeight="SemiBold">
+            <Border x:Name="bd" Padding="12,9" Margin="0,0,2,0" Background="Transparent" BorderBrush="Transparent" BorderThickness="0,0,0,2" Cursor="Hand" TextElement.Foreground="{DynamicResource Muted}" TextElement.FontWeight="SemiBold">
               <ContentPresenter ContentSource="Header" HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="#EEF2F7"/></Trigger>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
               <Trigger Property="IsSelected" Value="True">
-                <Setter TargetName="bd" Property="BorderBrush" Value="#0F6CBD"/>
-                <Setter TargetName="bd" Property="TextElement.Foreground" Value="#0F6CBD"/>
-                <Setter TargetName="bd" Property="Background" Value="White"/>
+                <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource Accent}"/>
+                <Setter TargetName="bd" Property="TextElement.Foreground" Value="{DynamicResource Accent}"/>
+                <Setter TargetName="bd" Property="Background" Value="{DynamicResource Card}"/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
-    <Style x:Key="Wrap" TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="Padding" Value="0,6"/></Style>
-    <Style x:Key="Grid" TargetType="DataGrid">
-      <Setter Property="AutoGenerateColumns" Value="False"/><Setter Property="IsReadOnly" Value="True"/><Setter Property="HeadersVisibility" Value="Column"/>
-      <Setter Property="GridLinesVisibility" Value="Horizontal"/><Setter Property="HorizontalGridLinesBrush" Value="#F0F1F3"/><Setter Property="BorderThickness" Value="0"/>
-      <Setter Property="Background" Value="White"/><Setter Property="RowHeaderWidth" Value="0"/><Setter Property="CanUserAddRows" Value="False"/>
-    </Style>
   </Window.Resources>
   <Grid>
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-    <Border Background="White" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1" Padding="24,16">
+    <Border Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Padding="24,16">
       <StackPanel>
-        <TextBlock x:Name="Title" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Text="Loading..."/>
-        <TextBlock x:Name="Subtitle" Foreground="#6B7280" Margin="0,2,0,0" TextWrapping="Wrap"/>
+        <TextBlock x:Name="Title" FontSize="20" FontWeight="SemiBold" Foreground="{DynamicResource Ink}" Text="Loading..."/>
+        <TextBlock x:Name="Subtitle" Foreground="{DynamicResource Muted}" Margin="0,2,0,0" TextWrapping="Wrap"/>
       </StackPanel>
     </Border>
-    <TabControl x:Name="Tabs" Grid.Row="1" Margin="16,12,16,0" Background="White" BorderBrush="#E5E7EB">
+    <TabControl x:Name="Tabs" Grid.Row="1" Margin="16,12,16,0" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}">
       <TabItem Header="Overview">
         <DataGrid x:Name="OvGrid" Style="{StaticResource Grid}">
           <DataGrid.Columns>
@@ -7861,17 +9874,23 @@ $DetailXaml = @'
           </DataGrid.Columns>
         </DataGrid>
       </TabItem>
-      <TabItem x:Name="TabTools" Header="Tools and MCP">
+      <TabItem x:Name="TabTools" Header="Tools and skills">
+        <DockPanel>
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+          <Button x:Name="BtnToolCalls" Content="Read tools called" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" IsEnabled="False" ToolTip="Add the tools this agent called in the last 30 days, from Defender telemetry. The first read takes up to half a minute; details of other agents then use the same read for ten minutes."/>
+          <TextBlock x:Name="ToolNote" Style="{StaticResource Note}"/>
+        </DockPanel>
         <DataGrid x:Name="ToolGrid" Style="{StaticResource Grid}">
           <DataGrid.Columns>
             <DataGridTextColumn Header="Kind" Binding="{Binding Kind}" Width="100" ElementStyle="{StaticResource Wrap}"/>
             <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
-            <DataGridTextColumn Header="Type" Binding="{Binding Type}" Width="110" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Type" Binding="{Binding Type}" Width="135" ElementStyle="{StaticResource Wrap}"/>
             <DataGridTextColumn Header="Authentication" Binding="{Binding Authentication}" Width="120" ElementStyle="{StaticResource Wrap}"/>
             <DataGridTextColumn Header="Approval" Binding="{Binding Approval}" Width="90" ElementStyle="{StaticResource Wrap}"/>
             <DataGridTextColumn Header="Description" Binding="{Binding Description}" Width="2*" ElementStyle="{StaticResource Wrap}"/>
           </DataGrid.Columns>
         </DataGrid>
+        </DockPanel>
       </TabItem>
       <TabItem x:Name="TabData" Header="Data">
         <DataGrid x:Name="DataGrid2" Style="{StaticResource Grid}">
@@ -7919,7 +9938,7 @@ $DetailXaml = @'
       <TabItem x:Name="TabAi" Header="AI activity">
         <Grid>
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="210"/></Grid.RowDefinitions>
-          <Border Padding="12,10" Background="#F9FAFB" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1">
+          <Border Padding="12,10" Background="{DynamicResource SurfaceAlt}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1">
             <DockPanel>
               <Button x:Name="BtnAiLoad" Content="Load from Purview audit" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Searches the Microsoft Purview audit log. The first search can take minutes; every agent you open afterwards reuses it."/>
               <ComboBox x:Name="AiDaysBox" DockPanel.Dock="Right" SelectedIndex="0" Width="110" VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="How far back to search. The service takes about a minute for 7 days and about ten minutes for 30.">
@@ -7927,7 +9946,7 @@ $DetailXaml = @'
               </ComboBox>
               <Button x:Name="BtnAiConv" Content="Whole conversation" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" IsEnabled="False" ToolTip="Show every event of the highlighted event's conversation in order, or go back to all events."/>
               <CheckBox x:Name="AiRiskyOnly" Content="Risky only" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0"/>
-              <TextBlock x:Name="AiNote" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#4B5563" Text="Not loaded yet."/>
+              <TextBlock x:Name="AiNote" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="{DynamicResource Muted}" Text="Not loaded yet."/>
             </DockPanel>
           </Border>
           <DataGrid x:Name="AiGrid" Grid.Row="1" Style="{StaticResource Grid}">
@@ -7939,10 +9958,10 @@ $DetailXaml = @'
               <DataGridTextColumn Header="Risk" Binding="{Binding Risk}" Width="70">
                 <DataGridTextColumn.ElementStyle>
                   <Style TargetType="TextBlock">
-                    <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#6B7280"/><Setter Property="VerticalAlignment" Value="Center"/>
+                    <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="VerticalAlignment" Value="Center"/>
                     <Style.Triggers>
-                      <DataTrigger Binding="{Binding Risk}" Value="High"><Setter Property="Foreground" Value="#B91C1C"/></DataTrigger>
-                      <DataTrigger Binding="{Binding Risk}" Value="Medium"><Setter Property="Foreground" Value="#B45309"/></DataTrigger>
+                      <DataTrigger Binding="{Binding Risk}" Value="High"><Setter Property="Foreground" Value="{DynamicResource DangerText}"/></DataTrigger>
+                      <DataTrigger Binding="{Binding Risk}" Value="Medium"><Setter Property="Foreground" Value="{DynamicResource Warning}"/></DataTrigger>
                     </Style.Triggers>
                   </Style>
                 </DataGridTextColumn.ElementStyle>
@@ -7951,7 +9970,7 @@ $DetailXaml = @'
               <DataGridTextColumn Header="Signals" Binding="{Binding Signals}" Width="1.1*" ElementStyle="{StaticResource Wrap}"/>
             </DataGrid.Columns>
           </DataGrid>
-          <Border Grid.Row="2" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0">
+          <Border Grid.Row="2" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0">
             <DataGrid x:Name="AiDetailGrid" Style="{StaticResource Grid}">
               <DataGrid.Columns>
                 <DataGridTextColumn Header="Section" Binding="{Binding Section}" Width="130" ElementStyle="{StaticResource Wrap}"/>
@@ -7965,7 +9984,7 @@ $DetailXaml = @'
     </TabControl>
     <Border Grid.Row="2" Padding="16,12" Margin="0,8,0,0">
       <Grid>
-        <TextBlock x:Name="Note" Foreground="#6B7280" VerticalAlignment="Center" FontSize="12"/>
+        <TextBlock x:Name="Note" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" FontSize="12"/>
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
           <Button x:Name="BtnExport" Content="Export JSON" Style="{DynamicResource Btn}" Margin="0,0,8,0"/>
           <Button x:Name="BtnClose" Content="Close" Style="{DynamicResource BtnAccent}" IsCancel="True" MinWidth="100"/>
@@ -7988,10 +10007,11 @@ function Set-DetailWindowContent {
     $Window.FindName('Subtitle').Text = ('{0}   |   {1}   |   {2}' -f $Detail.Overview.Kind, $Detail.Overview.Platform, $Detail.Overview.Status)
     $Window.FindName('OvGrid').ItemsSource = ConvertTo-FieldRows $Detail.Overview
     $Window.FindName('ShGrid').ItemsSource = ConvertTo-FieldRows $Detail.Sharing
-    $tools = @($Detail.McpServers | ForEach-Object { [pscustomobject]@{ Kind = 'MCP server'; Name = $_.Name; Type = $_.Type; Authentication = $_.Authentication; Approval = $_.Approval; Description = $_.Description } }) +
-             @($Detail.Tools | ForEach-Object { [pscustomobject]@{ Kind = 'Tool'; Name = $_.Name; Type = $_.Type; Authentication = $_.Authentication; Approval = $_.Approval; Description = $_.Description } })
+    $tools = @(Get-DetailToolRows $Detail)
     $Window.FindName('ToolGrid').ItemsSource = $tools
-    $Window.FindName('TabTools').Header = "Tools and MCP ($($tools.Count))"
+    $Window.FindName('TabTools').Header = "Tools and skills ($($tools.Count))"
+    $Window.FindName('ToolNote').Text = Get-ToolCallNote $Detail
+    $Window.FindName('BtnToolCalls').IsEnabled = $null -eq $Detail.ToolCalls
     $data = @($Detail.DataSources | ForEach-Object { [pscustomobject]@{ Kind = 'Data source'; Value = $_ } }) +
             @($Detail.Capabilities | ForEach-Object { [pscustomobject]@{ Kind = 'Capability'; Value = $_ } }) +
             @($Detail.ConnectedAgents | ForEach-Object { [pscustomobject]@{ Kind = 'Connected agent'; Value = $_ } }) +
@@ -8004,7 +10024,7 @@ function Set-DetailWindowContent {
     $Window.FindName('IdGrid').ItemsSource = ConvertTo-FieldRows $Detail.Identity
     $Window.FindName('UsGrid').ItemsSource = ConvertTo-FieldRows $Detail.Usage
     $Window.FindName('RiskGrid').ItemsSource = ConvertTo-FieldRows $Detail.Risk
-    $riskSeverity = $Detail.Risk['Severity']
+    $riskSeverity = if ((Get-SevRank ([string]$Detail.Risk['Risk level'])) -gt 0) { $Detail.Risk['Risk level'] } else { $Detail.Risk['Severity'] }
     $Window.FindName('TabRisk').Header = if ($riskSeverity) { "Risk ($riskSeverity)" } else { 'Risk' }
     $noPerms = if ($perms.Count -eq 0) { 'No permissions found for the agent identity or its blueprint.' } else { '' }
     $Window.FindName('Note').Text = $noPerms
@@ -8085,25 +10105,17 @@ $EndpointAiXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Endpoint AI" Width="1240" Height="760" MinWidth="900" MinHeight="520" ShowInTaskbar="False"
-        WindowStartupLocation="CenterOwner" Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
-  <Window.Resources>
-    <Style x:Key="Wrap" TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="Padding" Value="0,6"/></Style>
-    <Style x:Key="Grid" TargetType="DataGrid">
-      <Setter Property="AutoGenerateColumns" Value="False"/><Setter Property="IsReadOnly" Value="True"/><Setter Property="HeadersVisibility" Value="Column"/>
-      <Setter Property="GridLinesVisibility" Value="Horizontal"/><Setter Property="HorizontalGridLinesBrush" Value="#F0F1F3"/><Setter Property="BorderThickness" Value="0"/>
-      <Setter Property="Background" Value="White"/><Setter Property="RowHeaderWidth" Value="0"/><Setter Property="CanUserAddRows" Value="False"/>
-      <Setter Property="SelectionMode" Value="Single"/>
-    </Style>
-  </Window.Resources>
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource Canvas}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <Grid>
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="250"/></Grid.RowDefinitions>
-    <Border Background="White" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1" Padding="24,14">
+    <Border Style="{StaticResource PageHead}">
       <StackPanel>
-        <TextBlock FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Text="Endpoint AI: local agents and shadow AI"/>
-        <TextBlock x:Name="EpSummary" Foreground="#4B5563" Margin="0,2,0,0" TextWrapping="Wrap" Text="Loading..."/>
+        <TextBlock Style="{StaticResource PageTitle}" Text="Shadow AI"/>
+        <TextBlock Style="{StaticResource PageLead}" Text="Local AI agents and shadow AI on devices onboarded to Microsoft Defender for Endpoint."/>
+        <ContentControl Style="{StaticResource Summary}"><TextBlock x:Name="EpSummary" Style="{StaticResource SummaryText}" Text="Loading..."/></ContentControl>
       </StackPanel>
     </Border>
-    <Border Grid.Row="1" Padding="16,10" Background="#F9FAFB" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1">
+    <Border Grid.Row="1" Style="{StaticResource Toolbar}">
       <DockPanel>
         <Button x:Name="BtnEpExport" Content="Export" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Save the rows shown as CSV or JSON."/>
         <Button x:Name="BtnEpLoad" Content="Refresh" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Read the endpoint telemetry again from Microsoft Defender Advanced Hunting."/>
@@ -8113,41 +10125,46 @@ $EndpointAiXaml = @'
           <ComboBoxItem Content="Last 7 days" Tag="7"/><ComboBoxItem Content="Last 14 days" Tag="14"/><ComboBoxItem Content="Last 30 days" Tag="30"/>
         </ComboBox>
         <CheckBox x:Name="EpRiskyOnly" Content="Risky only" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="Show only tools rated High or Medium."/>
-        <TextBlock x:Name="EpNote" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#4B5563"/>
+        <TextBlock x:Name="EpNote" Style="{StaticResource Note}"/>
       </DockPanel>
     </Border>
-    <DataGrid x:Name="EpGrid" Grid.Row="2" Style="{StaticResource Grid}">
-      <DataGrid.Columns>
-        <DataGridTextColumn Header="Tool" Binding="{Binding Tool}" Width="1.2*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Category" Binding="{Binding Category}" Width="130" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Device" Binding="{Binding Device}" Width="1.1*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="User" Binding="{Binding User}" Width="110" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Risk" Binding="{Binding Risk}" Width="70">
-          <DataGridTextColumn.ElementStyle>
-            <Style TargetType="TextBlock">
-              <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#6B7280"/><Setter Property="VerticalAlignment" Value="Top"/><Setter Property="Padding" Value="0,6"/>
-              <Style.Triggers>
-                <DataTrigger Binding="{Binding Risk}" Value="High"><Setter Property="Foreground" Value="#B91C1C"/></DataTrigger>
-                <DataTrigger Binding="{Binding Risk}" Value="Medium"><Setter Property="Foreground" Value="#B45309"/></DataTrigger>
-              </Style.Triggers>
-            </Style>
-          </DataGridTextColumn.ElementStyle>
-        </DataGridTextColumn>
-        <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="100" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Blocked" Binding="{Binding Blocked}" Width="80" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Last seen" Binding="{Binding LastSeen, StringFormat=yyyy-MM-dd HH:mm}" Width="130" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Why" Binding="{Binding Why}" Width="2.4*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Seen by" Binding="{Binding Sources}" Width="1.2*" ElementStyle="{StaticResource Wrap}"/>
-      </DataGrid.Columns>
-    </DataGrid>
-    <Border Grid.Row="3" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0">
-      <DataGrid x:Name="EpDetailGrid" Style="{StaticResource Grid}">
+    <Border Grid.Row="2" Style="{StaticResource Surface}">
+      <DataGrid x:Name="EpGrid" Style="{StaticResource Grid}">
         <DataGrid.Columns>
-          <DataGridTextColumn Header="Section" Binding="{Binding Section}" Width="120" ElementStyle="{StaticResource Wrap}"/>
-          <DataGridTextColumn Header="Item" Binding="{Binding Item}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
-          <DataGridTextColumn Header="Info" Binding="{Binding Info}" Width="3*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Tool" Binding="{Binding Tool}" Width="1.2*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Category" Binding="{Binding Category}" Width="130" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Device" Binding="{Binding Device}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="User" Binding="{Binding User}" Width="110" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Risk" Binding="{Binding Risk}" Width="80">
+            <DataGridTextColumn.ElementStyle>
+              <Style TargetType="TextBlock">
+                <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="VerticalAlignment" Value="Top"/><Setter Property="Padding" Value="0,6"/>
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding Risk}" Value="High"><Setter Property="Foreground" Value="{DynamicResource DangerText}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding Risk}" Value="Medium"><Setter Property="Foreground" Value="{DynamicResource Warning}"/></DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </DataGridTextColumn.ElementStyle>
+          </DataGridTextColumn>
+          <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="100" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Blocked" Binding="{Binding Blocked}" Width="80" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Last seen" Binding="{Binding LastSeen, StringFormat=yyyy-MM-dd HH:mm}" Width="130" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Why" Binding="{Binding Why}" Width="2.4*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Seen by" Binding="{Binding Sources}" Width="1.2*" ElementStyle="{StaticResource Wrap}"/>
         </DataGrid.Columns>
       </DataGrid>
+    </Border>
+    <Border Grid.Row="3" Style="{StaticResource Surface}">
+      <DockPanel>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PaneHead}" Text="Details of the highlighted row"/>
+        <DataGrid x:Name="EpDetailGrid" Style="{StaticResource Grid}">
+          <DataGrid.Columns>
+            <DataGridTextColumn Header="Section" Binding="{Binding Section}" Width="120" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Item" Binding="{Binding Item}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Info" Binding="{Binding Info}" Width="3*" ElementStyle="{StaticResource Wrap}"/>
+          </DataGrid.Columns>
+        </DataGrid>
+      </DockPanel>
     </Border>
   </Grid>
 </Window>
@@ -8238,7 +10255,7 @@ function Invoke-EndpointAiBlockAction {
 
 function New-EndpointAiWindow {
     param([System.Windows.Window]$Owner)
-    $d = [Windows.Markup.XamlReader]::Parse($EndpointAiXaml)
+    $d = (New-XamlWindow $EndpointAiXaml)
     if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
     $script:epWindow = $d
     $d.FindName('BtnEpLoad').Add_Click({ Update-EndpointAiWindow -Window $script:epWindow -Load })
@@ -8267,87 +10284,86 @@ $CaCheckXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Conditional Access check" Width="1240" Height="760" MinWidth="860" MinHeight="480" ShowInTaskbar="False"
-        WindowStartupLocation="CenterOwner" Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
-  <Window.Resources>
-    <Style x:Key="Wrap" TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="Padding" Value="0,6"/></Style>
-    <Style x:Key="Grid" TargetType="DataGrid">
-      <Setter Property="AutoGenerateColumns" Value="False"/><Setter Property="IsReadOnly" Value="True"/><Setter Property="HeadersVisibility" Value="Column"/>
-      <Setter Property="GridLinesVisibility" Value="Horizontal"/><Setter Property="HorizontalGridLinesBrush" Value="#F0F1F3"/><Setter Property="BorderThickness" Value="0"/>
-      <Setter Property="Background" Value="White"/><Setter Property="RowHeaderWidth" Value="0"/><Setter Property="CanUserAddRows" Value="False"/>
-      <Setter Property="SelectionMode" Value="Single"/>
-    </Style>
-  </Window.Resources>
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource Canvas}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <Grid>
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="250"/></Grid.RowDefinitions>
-    <Border Background="White" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1" Padding="24,14">
+    <Border Style="{StaticResource PageHead}">
       <StackPanel>
-        <TextBlock FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Text="Is Conditional Access really stopping these agents?"/>
-        <TextBlock x:Name="CaSummary" Foreground="#4B5563" Margin="0,2,0,0" TextWrapping="Wrap"/>
+        <TextBlock Style="{StaticResource PageTitle}" Text="Conditional Access"/>
+        <TextBlock Style="{StaticResource PageLead}" Text="Is Conditional Access really stopping these agents? One verdict for each way an agent signs in, backed by What If and real sign-ins."/>
+        <ContentControl Style="{StaticResource Summary}"><TextBlock x:Name="CaSummary" Style="{StaticResource SummaryText}"/></ContentControl>
       </StackPanel>
     </Border>
-    <Border Grid.Row="1" Padding="16,9" Background="#F9FAFB" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1">
+    <Border Grid.Row="1" Style="{StaticResource Toolbar}">
       <DockPanel>
         <Button x:Name="BtnCaLoad" Content="Refresh" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" VerticalAlignment="Center" ToolTip="Read the policies, the agents' Entra risk and their sign-ins again, and ask Entra's What If evaluator."/>
         <Button x:Name="BtnCaLogs" Content="Add sign-in logs" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" VerticalAlignment="Center" Visibility="Collapsed" ToolTip="Grant AuditLog.Read.All, to see which policy caused each denial, what report-only policies would have blocked, and when policies changed. It needs an administrator's consent."/>
-        <TextBlock x:Name="CaNote" TextWrapping="Wrap" Foreground="#4B5563" VerticalAlignment="Center"/>
+        <TextBlock x:Name="CaNote" Style="{StaticResource Note}"/>
       </DockPanel>
     </Border>
-    <DataGrid x:Name="CaFindings" Grid.Row="2" Style="{StaticResource Grid}" MaxHeight="170" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1">
-      <DataGrid.Columns>
-        <DataGridTextColumn Header="Across the tenant" Binding="{Binding Level}" Width="140">
-          <DataGridTextColumn.ElementStyle>
-            <Style TargetType="TextBlock">
-              <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#6B7280"/><Setter Property="Padding" Value="0,6"/>
-              <Style.Triggers>
-                <DataTrigger Binding="{Binding Level}" Value="Problem"><Setter Property="Foreground" Value="#B91C1C"/></DataTrigger>
-                <DataTrigger Binding="{Binding Level}" Value="Warning"><Setter Property="Foreground" Value="#B45309"/></DataTrigger>
-                <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=DataGridRow}}" Value="True"><Setter Property="Foreground" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=DataGridCell}}"/></DataTrigger>
-              </Style.Triggers>
-            </Style>
-          </DataGridTextColumn.ElementStyle>
-        </DataGridTextColumn>
-        <DataGridTextColumn Header="Finding" Binding="{Binding Finding}" Width="*" ElementStyle="{StaticResource Wrap}"/>
-      </DataGrid.Columns>
-    </DataGrid>
-    <DataGrid x:Name="CaGrid" Grid.Row="3" Style="{StaticResource Grid}">
-      <DataGrid.Columns>
-        <DataGridTextColumn Header="Agent" Binding="{Binding Agent}" Width="1.5*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Type" Binding="{Binding AgentType}" Width="115" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Entra risk now" Binding="{Binding EntraRisk}" Width="190" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Blocked now (as itself)" Binding="{Binding BlockedNowText}" Width="160" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Verdict" Binding="{Binding Overall}" Width="125">
-          <DataGridTextColumn.ElementStyle>
-            <Style TargetType="TextBlock">
-              <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#6B7280"/><Setter Property="VerticalAlignment" Value="Top"/><Setter Property="Padding" Value="0,6"/>
-              <Style.Triggers>
-                <DataTrigger Binding="{Binding Overall}" Value="Not covered"><Setter Property="Foreground" Value="#B91C1C"/></DataTrigger>
-                <DataTrigger Binding="{Binding Overall}" Value="Wrong resources"><Setter Property="Foreground" Value="#B91C1C"/></DataTrigger>
-                <DataTrigger Binding="{Binding Overall}" Value="No effect"><Setter Property="Foreground" Value="#B91C1C"/></DataTrigger>
-                <DataTrigger Binding="{Binding Overall}" Value="Partly"><Setter Property="Foreground" Value="#B45309"/></DataTrigger>
-                <DataTrigger Binding="{Binding Overall}" Value="Report-only"><Setter Property="Foreground" Value="#B45309"/></DataTrigger>
-                <DataTrigger Binding="{Binding Overall}" Value="Possible"><Setter Property="Foreground" Value="#B45309"/></DataTrigger>
-                <DataTrigger Binding="{Binding Overall}" Value="User policies only"><Setter Property="Foreground" Value="#B45309"/></DataTrigger>
-                <DataTrigger Binding="{Binding Overall}" Value="Would block"><Setter Property="Foreground" Value="#0B6A0B"/></DataTrigger>
-                <DataTrigger Binding="{Binding Overall}" Value="Proven"><Setter Property="Foreground" Value="#0B6A0B"/></DataTrigger>
-                <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=DataGridRow}}" Value="True"><Setter Property="Foreground" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=DataGridCell}}"/></DataTrigger>
-              </Style.Triggers>
-            </Style>
-          </DataGridTextColumn.ElementStyle>
-        </DataGridTextColumn>
-        <DataGridTextColumn Header="As itself" Binding="{Binding AsItselfCell}" Width="125" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Own user account" Binding="{Binding OwnAccountCell}" Width="135" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="For a user" Binding="{Binding ForUserCell}" Width="135" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Signed in (30 days)" Binding="{Binding FlowsUsed}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
-      </DataGrid.Columns>
-    </DataGrid>
-    <Border Grid.Row="4" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0">
-      <DataGrid x:Name="CaDetailGrid" Style="{StaticResource Grid}">
+    <Border Grid.Row="2" Style="{StaticResource Surface}">
+      <DataGrid x:Name="CaFindings" Style="{StaticResource Grid}" MaxHeight="170">
         <DataGrid.Columns>
-          <DataGridTextColumn Header="Section" Binding="{Binding Section}" Width="90" ElementStyle="{StaticResource Wrap}"/>
-          <DataGridTextColumn Header="Item" Binding="{Binding Item}" Width="1.2*" ElementStyle="{StaticResource Wrap}"/>
-          <DataGridTextColumn Header="Info" Binding="{Binding Info}" Width="3*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Across the tenant" Binding="{Binding Level}" Width="140">
+            <DataGridTextColumn.ElementStyle>
+              <Style TargetType="TextBlock">
+                <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="Padding" Value="0,6"/>
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding Level}" Value="Problem"><Setter Property="Foreground" Value="{DynamicResource DangerText}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding Level}" Value="Warning"><Setter Property="Foreground" Value="{DynamicResource Warning}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=DataGridRow}}" Value="True"><Setter Property="Foreground" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=DataGridCell}}"/></DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </DataGridTextColumn.ElementStyle>
+          </DataGridTextColumn>
+          <DataGridTextColumn Header="Finding" Binding="{Binding Finding}" Width="*" ElementStyle="{StaticResource Wrap}"/>
         </DataGrid.Columns>
       </DataGrid>
+    </Border>
+    <Border Grid.Row="3" Style="{StaticResource Surface}">
+      <DataGrid x:Name="CaGrid" Style="{StaticResource Grid}">
+        <DataGrid.Columns>
+          <DataGridTextColumn Header="Agent" Binding="{Binding Agent}" Width="1.5*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Type" Binding="{Binding AgentType}" Width="115" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Entra risk now" Binding="{Binding EntraRisk}" Width="190" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Blocked now (as itself)" Binding="{Binding BlockedNowText}" Width="160" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Verdict" Binding="{Binding Overall}" Width="125">
+            <DataGridTextColumn.ElementStyle>
+              <Style TargetType="TextBlock">
+                <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="VerticalAlignment" Value="Top"/><Setter Property="Padding" Value="0,6"/>
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding Overall}" Value="Not covered"><Setter Property="Foreground" Value="{DynamicResource DangerText}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding Overall}" Value="Wrong resources"><Setter Property="Foreground" Value="{DynamicResource DangerText}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding Overall}" Value="No effect"><Setter Property="Foreground" Value="{DynamicResource DangerText}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding Overall}" Value="Partly"><Setter Property="Foreground" Value="{DynamicResource Warning}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding Overall}" Value="Report-only"><Setter Property="Foreground" Value="{DynamicResource Warning}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding Overall}" Value="Possible"><Setter Property="Foreground" Value="{DynamicResource Warning}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding Overall}" Value="User policies only"><Setter Property="Foreground" Value="{DynamicResource Warning}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding Overall}" Value="Would block"><Setter Property="Foreground" Value="{DynamicResource SuccessText}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding Overall}" Value="Proven"><Setter Property="Foreground" Value="{DynamicResource SuccessText}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=DataGridRow}}" Value="True"><Setter Property="Foreground" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=DataGridCell}}"/></DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </DataGridTextColumn.ElementStyle>
+          </DataGridTextColumn>
+          <DataGridTextColumn Header="As itself" Binding="{Binding AsItselfCell}" Width="125" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Own user account" Binding="{Binding OwnAccountCell}" Width="135" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="For a user" Binding="{Binding ForUserCell}" Width="135" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Signed in (30 days)" Binding="{Binding FlowsUsed}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
+        </DataGrid.Columns>
+      </DataGrid>
+    </Border>
+    <Border Grid.Row="4" Style="{StaticResource Surface}">
+      <DockPanel>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PaneHead}" Text="Why: the highlighted agent"/>
+        <DataGrid x:Name="CaDetailGrid" Style="{StaticResource Grid}">
+          <DataGrid.Columns>
+            <DataGridTextColumn Header="Section" Binding="{Binding Section}" Width="90" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Item" Binding="{Binding Item}" Width="1.2*" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Info" Binding="{Binding Info}" Width="3*" ElementStyle="{StaticResource Wrap}"/>
+          </DataGrid.Columns>
+        </DataGrid>
+      </DockPanel>
     </Border>
   </Grid>
 </Window>
@@ -8384,7 +10400,7 @@ function Format-CaVerdictCounts {
 # report already read; otherwise Update-CaCheckWindow -Load reads one.
 function New-CaCheckWindow {
     param([object]$Report, [System.Windows.Window]$Owner)
-    $d = [Windows.Markup.XamlReader]::Parse($CaCheckXaml)
+    $d = (New-XamlWindow $CaCheckXaml)
     if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
     $script:caWindow = $d
     $d.FindName('CaGrid').Add_SelectionChanged({
@@ -8445,61 +10461,55 @@ $AgentUsersXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Agent users" Width="1240" Height="700" MinWidth="900" MinHeight="480" ShowInTaskbar="False"
-        WindowStartupLocation="CenterOwner" Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
-  <Window.Resources>
-    <Style x:Key="Wrap" TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="Padding" Value="0,6"/></Style>
-    <Style x:Key="Grid" TargetType="DataGrid">
-      <Setter Property="AutoGenerateColumns" Value="False"/><Setter Property="IsReadOnly" Value="True"/><Setter Property="HeadersVisibility" Value="Column"/>
-      <Setter Property="GridLinesVisibility" Value="Horizontal"/><Setter Property="HorizontalGridLinesBrush" Value="#F0F1F3"/><Setter Property="BorderThickness" Value="0"/>
-      <Setter Property="Background" Value="White"/><Setter Property="RowHeaderWidth" Value="0"/><Setter Property="CanUserAddRows" Value="False"/>
-      <Setter Property="SelectionMode" Value="Single"/>
-    </Style>
-  </Window.Resources>
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource Canvas}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <Grid>
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-    <Border Background="White" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1" Padding="24,14">
+    <Border Style="{StaticResource PageHead}">
       <StackPanel>
-        <TextBlock FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Text="Who uses which agent"/>
-        <TextBlock x:Name="AuSummary" Foreground="#4B5563" Margin="0,2,0,0" TextWrapping="Wrap" Text="Loading..."/>
+        <TextBlock Style="{StaticResource PageTitle}" Text="Users"/>
+        <TextBlock Style="{StaticResource PageLead}" Text="Who uses which agent, and whether each user has an Agent 365 or E7 license."/>
+        <ContentControl Style="{StaticResource Summary}"><TextBlock x:Name="AuSummary" Style="{StaticResource SummaryText}" Text="Loading..."/></ContentControl>
       </StackPanel>
     </Border>
-    <Border Grid.Row="1" Padding="16,10" Background="#F9FAFB" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1">
+    <Border Grid.Row="1" Style="{StaticResource Toolbar}">
       <DockPanel>
         <Button x:Name="BtnAuExport" Content="Export" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Save the rows shown as CSV or JSON, with the counts for 7, 14 and 30 days."/>
         <Button x:Name="BtnAuLoad" Content="Refresh" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Read the interactions and licenses again."/>
-        <TextBox x:Name="AuSearch" DockPanel.Dock="Right" Width="200" Height="30" Margin="12,0,0,0" VerticalContentAlignment="Center" ToolTip="Show only rows whose agent, user or account contains this text."/>
+        <TextBox x:Name="AuSearch" DockPanel.Dock="Right" Width="210" Margin="12,0,0,0" Tag="Search" ToolTip="Show only rows whose agent, user or account contains this text."/>
         <CheckBox x:Name="AuUnlicensed" Content="No Agent 365 or E7 license only" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="Show only users who have neither an Agent 365 nor a Microsoft 365 E7 license."/>
         <ComboBox x:Name="AuDaysBox" DockPanel.Dock="Right" SelectedIndex="2" Width="120" VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="Show users who interacted with an agent in this period. Defender keeps about 30 days.">
           <ComboBoxItem Content="Last 7 days" Tag="7"/><ComboBoxItem Content="Last 14 days" Tag="14"/><ComboBoxItem Content="Last 30 days" Tag="30"/>
         </ComboBox>
-        <TextBlock x:Name="AuNote" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#4B5563"/>
+        <TextBlock x:Name="AuNote" Style="{StaticResource Note}"/>
       </DockPanel>
     </Border>
-    <DataGrid x:Name="AuGrid" Grid.Row="2" Style="{StaticResource Grid}">
-      <DataGrid.Columns>
-        <DataGridTextColumn Header="Agent" Binding="{Binding Agent}" Width="1.4*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="User" Binding="{Binding User}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Account" Binding="{Binding Upn}" Width="2*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Type" Binding="{Binding Kind}" Width="125" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Interactions" Binding="{Binding Interactions}" Width="95" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Last interaction" Binding="{Binding Last, StringFormat=yyyy-MM-dd HH:mm}" Width="135" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Licensed" Binding="{Binding Licensed}" Width="80">
-          <DataGridTextColumn.ElementStyle>
-            <Style TargetType="TextBlock">
-              <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#6B7280"/><Setter Property="VerticalAlignment" Value="Top"/><Setter Property="Padding" Value="0,6"/>
-              <Style.Triggers>
-                <DataTrigger Binding="{Binding Licensed}" Value="No"><Setter Property="Foreground" Value="#B91C1C"/></DataTrigger>
-                <DataTrigger Binding="{Binding Licensed}" Value="Yes"><Setter Property="Foreground" Value="#0B6A0B"/></DataTrigger>
-              </Style.Triggers>
-            </Style>
-          </DataGridTextColumn.ElementStyle>
-        </DataGridTextColumn>
-        <DataGridTextColumn Header="Agent 365 or E7" Binding="{Binding License}" Width="1.1*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="SKUs" Binding="{Binding LicenseDetail}" Width="1.2*" ElementStyle="{StaticResource Wrap}"/>
-      </DataGrid.Columns>
-    </DataGrid>
-    <Border Grid.Row="3" Background="#F9FAFB" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0" Padding="16,8">
-      <TextBlock TextWrapping="Wrap" Foreground="#6B7280" Text="Counts are the interactions the audit trail ties to a user and to a catalog agent; Defender keeps about 30 days. A license counts unless its Agent 365 plan is turned off. Licenses assigned through groups are included."/>
+    <Border Grid.Row="2" Style="{StaticResource Surface}">
+      <DataGrid x:Name="AuGrid" Style="{StaticResource Grid}">
+        <DataGrid.Columns>
+          <DataGridTextColumn Header="Agent" Binding="{Binding Agent}" Width="1.4*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="User" Binding="{Binding User}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Account" Binding="{Binding Upn}" Width="2*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Type" Binding="{Binding Kind}" Width="125" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Interactions" Binding="{Binding Interactions}" Width="95" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Last interaction" Binding="{Binding Last, StringFormat=yyyy-MM-dd HH:mm}" Width="135" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Licensed" Binding="{Binding Licensed}" Width="80">
+            <DataGridTextColumn.ElementStyle>
+              <Style TargetType="TextBlock">
+                <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="VerticalAlignment" Value="Top"/><Setter Property="Padding" Value="0,6"/>
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding Licensed}" Value="No"><Setter Property="Foreground" Value="{DynamicResource DangerText}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding Licensed}" Value="Yes"><Setter Property="Foreground" Value="{DynamicResource SuccessText}"/></DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </DataGridTextColumn.ElementStyle>
+          </DataGridTextColumn>
+          <DataGridTextColumn Header="Agent 365 or E7" Binding="{Binding License}" Width="1.1*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="SKUs" Binding="{Binding LicenseDetail}" Width="1.2*" ElementStyle="{StaticResource Wrap}"/>
+        </DataGrid.Columns>
+      </DataGrid>
+    </Border>
+    <Border Grid.Row="3" Style="{StaticResource Footer}">
+      <TextBlock Style="{StaticResource Note}" Text="Counts are the interactions the audit trail ties to a user and to a catalog agent; Defender keeps about 30 days. A license counts unless its Agent 365 plan is turned off. Licenses assigned through groups are included."/>
     </Border>
   </Grid>
 </Window>
@@ -8537,7 +10547,7 @@ function Update-AgentUsersWindow {
 
 function New-AgentUsersWindow {
     param([System.Windows.Window]$Owner, [object[]]$Packages, [string[]]$OnlyIds)
-    $d = [Windows.Markup.XamlReader]::Parse($AgentUsersXaml)
+    $d = (New-XamlWindow $AgentUsersXaml)
     if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
     $script:auWindow = $d
     $script:auState = @{ Packages = @($Packages); OnlyIds = @($OnlyIds | Where-Object { $_ }) }
@@ -8566,62 +10576,59 @@ $PolicyHitsXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Policy hits" Width="1280" Height="760" MinWidth="960" MinHeight="520" ShowInTaskbar="False"
-        WindowStartupLocation="CenterOwner" Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
-  <Window.Resources>
-    <Style x:Key="Wrap" TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="Padding" Value="0,6"/></Style>
-    <Style x:Key="Grid" TargetType="DataGrid">
-      <Setter Property="AutoGenerateColumns" Value="False"/><Setter Property="IsReadOnly" Value="True"/><Setter Property="HeadersVisibility" Value="Column"/>
-      <Setter Property="GridLinesVisibility" Value="Horizontal"/><Setter Property="HorizontalGridLinesBrush" Value="#F0F1F3"/><Setter Property="BorderThickness" Value="0"/>
-      <Setter Property="Background" Value="White"/><Setter Property="RowHeaderWidth" Value="0"/><Setter Property="CanUserAddRows" Value="False"/>
-      <Setter Property="SelectionMode" Value="Single"/>
-    </Style>
-  </Window.Resources>
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource Canvas}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <Grid>
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="230"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-    <Border Background="White" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1" Padding="24,14">
+    <Border Style="{StaticResource PageHead}">
       <StackPanel>
-        <TextBlock FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Text="Purview policy hits on agents"/>
-        <TextBlock x:Name="PhSummary" Foreground="#4B5563" Margin="0,2,0,0" TextWrapping="Wrap" Text="Loading..."/>
+        <TextBlock Style="{StaticResource PageTitle}" Text="Policy hits"/>
+        <TextBlock Style="{StaticResource PageLead}" Text="Purview DLP rule matches, and DLP or Insider Risk alerts, on agents."/>
+        <ContentControl Style="{StaticResource Summary}"><TextBlock x:Name="PhSummary" Style="{StaticResource SummaryText}" Text="Loading..."/></ContentControl>
       </StackPanel>
     </Border>
-    <Border Grid.Row="1" Padding="16,10" Background="#F9FAFB" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1">
+    <Border Grid.Row="1" Style="{StaticResource Toolbar}">
       <DockPanel>
         <Button x:Name="BtnPhExport" Content="Export" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Save the rows shown as CSV or JSON, with the counts for 7, 14 and 30 days."/>
         <Button x:Name="BtnPhLoad" Content="Refresh" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Read the matches and alerts again."/>
         <Button x:Name="BtnPhAlerts" Content="Defender alerts..." DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="List the Defender alerts that concern agents (Security for AI, Defender for AI Services and others), for the same agents and period."/>
-        <TextBox x:Name="PhSearch" DockPanel.Dock="Right" Width="180" Height="30" Margin="12,0,0,0" VerticalContentAlignment="Center" ToolTip="Show only rows whose agent, policy, rule, item or person contains this text."/>
+        <TextBox x:Name="PhSearch" DockPanel.Dock="Right" Width="210" Margin="12,0,0,0" Tag="Search" ToolTip="Show only rows whose agent, policy, rule, item or person contains this text."/>
         <CheckBox x:Name="PhAll" Content="Include hits not tied to an agent" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="Also list hits that name only a person, so no agent can be named. They are counted in the summary either way."/>
         <ComboBox x:Name="PhDaysBox" DockPanel.Dock="Right" SelectedIndex="2" Width="120" VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="Show hits in this period. Defender keeps about 30 days.">
           <ComboBoxItem Content="Last 7 days" Tag="7"/><ComboBoxItem Content="Last 14 days" Tag="14"/><ComboBoxItem Content="Last 30 days" Tag="30"/>
         </ComboBox>
-        <TextBlock x:Name="PhNote" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#4B5563"/>
+        <TextBlock x:Name="PhNote" Style="{StaticResource Note}"/>
       </DockPanel>
     </Border>
-    <DataGrid x:Name="PhGrid" Grid.Row="2" Style="{StaticResource Grid}">
-      <DataGrid.Columns>
-        <DataGridTextColumn Header="Agent" Binding="{Binding Agent}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Policy" Binding="{Binding Policy}" Width="1.7*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Rule" Binding="{Binding Rule}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="What it did" Binding="{Binding Did}" Width="1.1*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Where" Binding="{Binding Where}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Item" Binding="{Binding Item}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Person" Binding="{Binding User}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Hits" Binding="{Binding Hits}" Width="50" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Last hit" Binding="{Binding Last, StringFormat=yyyy-MM-dd HH:mm}" Width="125" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Tied by" Binding="{Binding Tied}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
-      </DataGrid.Columns>
-    </DataGrid>
-    <Border Grid.Row="3" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0">
-      <DataGrid x:Name="PhDetailGrid" Style="{StaticResource Grid}">
+    <Border Grid.Row="2" Style="{StaticResource Surface}">
+      <DataGrid x:Name="PhGrid" Style="{StaticResource Grid}">
         <DataGrid.Columns>
-          <DataGridTextColumn Header="Section" Binding="{Binding Section}" Width="110" ElementStyle="{StaticResource Wrap}"/>
-          <DataGridTextColumn Header="Item" Binding="{Binding Item}" Width="1.1*" ElementStyle="{StaticResource Wrap}"/>
-          <DataGridTextColumn Header="Info" Binding="{Binding Info}" Width="3.5*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Agent" Binding="{Binding Agent}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Policy" Binding="{Binding Policy}" Width="1.7*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Rule" Binding="{Binding Rule}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="What it did" Binding="{Binding Did}" Width="1.1*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Where" Binding="{Binding Where}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Item" Binding="{Binding Item}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Person" Binding="{Binding User}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Hits" Binding="{Binding Hits}" Width="50" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Last hit" Binding="{Binding Last, StringFormat=yyyy-MM-dd HH:mm}" Width="125" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Tied by" Binding="{Binding Tied}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
         </DataGrid.Columns>
       </DataGrid>
     </Border>
-    <Border Grid.Row="4" Background="#F9FAFB" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0" Padding="16,8">
-      <TextBlock TextWrapping="Wrap" Foreground="#6B7280" Text="This shows what fired, not which policies are configured for agents. A hit is tied to an agent through the application id it names or through an agent user account; hits that name only a person stay unattributed. Select a row for everything known about it. Insider Risk alerts come through the Microsoft Graph alerts API; Communication Compliance has no source here."/>
+    <Border Grid.Row="3" Style="{StaticResource Surface}">
+      <DockPanel>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PaneHead}" Text="Details of the highlighted hit"/>
+        <DataGrid x:Name="PhDetailGrid" Style="{StaticResource Grid}">
+          <DataGrid.Columns>
+            <DataGridTextColumn Header="Section" Binding="{Binding Section}" Width="110" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Item" Binding="{Binding Item}" Width="1.1*" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Info" Binding="{Binding Info}" Width="3.5*" ElementStyle="{StaticResource Wrap}"/>
+          </DataGrid.Columns>
+        </DataGrid>
+      </DockPanel>
+    </Border>
+    <Border Grid.Row="4" Style="{StaticResource Footer}">
+      <TextBlock Style="{StaticResource Note}" Text="This shows what fired, not which policies are configured for agents. A hit is tied to an agent through the application id it names or through an agent user account; hits that name only a person stay unattributed. Select a row for everything known about it. Insider Risk alerts come through the Microsoft Graph alerts API; Communication Compliance has no source here."/>
     </Border>
   </Grid>
 </Window>
@@ -8663,14 +10670,14 @@ function Update-PolicyHitsWindow {
         $summary.Text = ("Last {0} days: {1} hit(s) on {2} agent(s): {3}. {4} more hit(s) name only a person, so no agent can be named{5}." -f
             $days, ($s.Total - $s.Unattributed), $s.Agents, $counts, $s.Unattributed, $(if ($s.Unattributed -and -not [bool]$Window.FindName('PhAll').IsChecked -and -not $view.Fallback) { ' (tick the box to list them)' } else { '' }))
     }
-    $note.Text = if ($report.Note) { $report.Note } elseif ($view.Fallback) { "No hit in this period names an agent, so the {0} row(s) that name only a person are listed." -f $shown.Count } elseif ($shown.Count) { "{0} row(s). Select one for the detail." -f $shown.Count } else { 'Nothing to show for this period and filters.' }
+    $note.Text = if ($report.Note) { $report.Note } elseif ($view.Fallback) { "No hit in this period names an agent, so the {0} row(s) that name only a person are listed." -f $shown.Count } elseif ($shown.Count) { "{0} row(s). Select one for the detail." -f $shown.Count } elseif ($ticked.Count) { "Nothing to show for the $($ticked.Count) ticked agent(s) in this period and filters. Clear the selection on All agents to cover every agent." } else { 'Nothing to show for this period and filters.' }
     if ($shown.Count) { $grid.SelectedIndex = 0 }
     $detail.ItemsSource = @(if ($grid.SelectedItem) { Get-PolicyHitDetailRows $grid.SelectedItem })
 }
 
 function New-PolicyHitsWindow {
     param([System.Windows.Window]$Owner, [object[]]$Packages, [string[]]$OnlyIds)
-    $d = [Windows.Markup.XamlReader]::Parse($PolicyHitsXaml)
+    $d = (New-XamlWindow $PolicyHitsXaml)
     if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
     $script:phWindow = $d
     $script:phState = @{ Packages = @($Packages); OnlyIds = @($OnlyIds | Where-Object { $_ }) }
@@ -8705,25 +10712,17 @@ $AgentAlertsXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Defender alerts on agents" Width="1280" Height="760" MinWidth="960" MinHeight="520" ShowInTaskbar="False"
-        WindowStartupLocation="CenterOwner" Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
-  <Window.Resources>
-    <Style x:Key="Wrap" TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="Padding" Value="0,6"/></Style>
-    <Style x:Key="Grid" TargetType="DataGrid">
-      <Setter Property="AutoGenerateColumns" Value="False"/><Setter Property="IsReadOnly" Value="True"/><Setter Property="HeadersVisibility" Value="Column"/>
-      <Setter Property="GridLinesVisibility" Value="Horizontal"/><Setter Property="HorizontalGridLinesBrush" Value="#F0F1F3"/><Setter Property="BorderThickness" Value="0"/>
-      <Setter Property="Background" Value="White"/><Setter Property="RowHeaderWidth" Value="0"/><Setter Property="CanUserAddRows" Value="False"/>
-      <Setter Property="SelectionMode" Value="Single"/>
-    </Style>
-  </Window.Resources>
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource Canvas}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <Grid>
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="230"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-    <Border Background="White" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1" Padding="24,14">
+    <Border Style="{StaticResource PageHead}">
       <StackPanel>
-        <TextBlock FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Text="Defender alerts on agents"/>
-        <TextBlock x:Name="AaSummary" Foreground="#4B5563" Margin="0,2,0,0" TextWrapping="Wrap" Text="Loading..."/>
+        <TextBlock Style="{StaticResource PageTitle}" Text="Alerts"/>
+        <TextBlock Style="{StaticResource PageLead}" Text="Defender XDR alerts that concern agents, with response actions."/>
+        <ContentControl Style="{StaticResource Summary}"><TextBlock x:Name="AaSummary" Style="{StaticResource SummaryText}" Text="Loading..."/></ContentControl>
       </StackPanel>
     </Border>
-    <Border Grid.Row="1" Padding="16,10" Background="#F9FAFB" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1">
+    <Border Grid.Row="1" Style="{StaticResource Toolbar}">
       <DockPanel>
         <Button x:Name="BtnAaExport" Content="Export" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Save the rows shown as CSV or JSON."/>
         <Button x:Name="BtnAaOpen" Content="Open in Defender" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" IsEnabled="False" ToolTip="Open the selected alert in the Microsoft Defender portal."/>
@@ -8739,48 +10738,53 @@ $AgentAlertsXaml = @'
           </Button.ContextMenu>
         </Button>
         <Button x:Name="BtnAaLoad" Content="Refresh" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Read the alerts again."/>
-        <TextBox x:Name="AaSearch" DockPanel.Dock="Right" Width="180" Height="30" Margin="12,0,0,0" VerticalContentAlignment="Center" ToolTip="Show only alerts whose agent, title, category or source contains this text."/>
+        <TextBox x:Name="AaSearch" DockPanel.Dock="Right" Width="210" Margin="12,0,0,0" Tag="Search" ToolTip="Show only alerts whose agent, title, category or source contains this text."/>
         <ComboBox x:Name="AaSevBox" DockPanel.Dock="Right" SelectedIndex="0" Width="150" VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="Show alerts at or above this severity.">
           <ComboBoxItem Content="All severities" Tag="Informational"/><ComboBoxItem Content="Low and above" Tag="Low"/><ComboBoxItem Content="Medium and above" Tag="Medium"/><ComboBoxItem Content="High only" Tag="High"/>
         </ComboBox>
         <ComboBox x:Name="AaDaysBox" DockPanel.Dock="Right" SelectedIndex="2" Width="120" VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="Show alerts raised in this period. Defender keeps about 30 days.">
           <ComboBoxItem Content="Last 7 days" Tag="7"/><ComboBoxItem Content="Last 14 days" Tag="14"/><ComboBoxItem Content="Last 30 days" Tag="30"/>
         </ComboBox>
-        <TextBlock x:Name="AaNote" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#4B5563"/>
+        <TextBlock x:Name="AaNote" Style="{StaticResource Note}"/>
       </DockPanel>
     </Border>
-    <DataGrid x:Name="AaGrid" Grid.Row="2" Style="{StaticResource Grid}">
-      <DataGrid.Columns>
-        <DataGridTextColumn Header="Raised" Binding="{Binding Time, StringFormat=yyyy-MM-dd HH:mm}" Width="125" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Agent" Binding="{Binding Agent}" Width="1.4*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Alert" Binding="{Binding Title}" Width="2.4*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Severity" Binding="{Binding Severity}" Width="90">
-          <DataGridTextColumn.ElementStyle>
-            <Style TargetType="TextBlock">
-              <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#6B7280"/><Setter Property="VerticalAlignment" Value="Top"/><Setter Property="Padding" Value="0,6"/>
-              <Style.Triggers>
-                <DataTrigger Binding="{Binding Severity}" Value="High"><Setter Property="Foreground" Value="#B91C1C"/></DataTrigger>
-                <DataTrigger Binding="{Binding Severity}" Value="Medium"><Setter Property="Foreground" Value="#B45309"/></DataTrigger>
-              </Style.Triggers>
-            </Style>
-          </DataGridTextColumn.ElementStyle>
-        </DataGridTextColumn>
-        <DataGridTextColumn Header="Category" Binding="{Binding Category}" Width="1.1*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Source" Binding="{Binding Source}" Width="1.6*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Tied by" Binding="{Binding Via}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
-      </DataGrid.Columns>
-    </DataGrid>
-    <Border Grid.Row="3" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0">
-      <DataGrid x:Name="AaDetailGrid" Style="{StaticResource Grid}">
+    <Border Grid.Row="2" Style="{StaticResource Surface}">
+      <DataGrid x:Name="AaGrid" Style="{StaticResource Grid}">
         <DataGrid.Columns>
-          <DataGridTextColumn Header="Section" Binding="{Binding Section}" Width="110" ElementStyle="{StaticResource Wrap}"/>
-          <DataGridTextColumn Header="Item" Binding="{Binding Item}" Width="1.1*" ElementStyle="{StaticResource Wrap}"/>
-          <DataGridTextColumn Header="Info" Binding="{Binding Info}" Width="3.5*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Raised" Binding="{Binding Time, StringFormat=yyyy-MM-dd HH:mm}" Width="125" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Agent" Binding="{Binding Agent}" Width="1.4*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Alert" Binding="{Binding Title}" Width="2.4*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Severity" Binding="{Binding Severity}" Width="90">
+            <DataGridTextColumn.ElementStyle>
+              <Style TargetType="TextBlock">
+                <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="VerticalAlignment" Value="Top"/><Setter Property="Padding" Value="0,6"/>
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding Severity}" Value="High"><Setter Property="Foreground" Value="{DynamicResource DangerText}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding Severity}" Value="Medium"><Setter Property="Foreground" Value="{DynamicResource Warning}"/></DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </DataGridTextColumn.ElementStyle>
+          </DataGridTextColumn>
+          <DataGridTextColumn Header="Category" Binding="{Binding Category}" Width="1.1*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Source" Binding="{Binding Source}" Width="1.6*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Tied by" Binding="{Binding Via}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
         </DataGrid.Columns>
       </DataGrid>
     </Border>
-    <Border Grid.Row="4" Background="#F9FAFB" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0" Padding="16,8">
-      <TextBlock TextWrapping="Wrap" Foreground="#6B7280" Text="An alert is listed when it carries the agent as an entity, or names the Azure AI resource a Foundry agent runs on. Defender for AI Services alerts about model deployments name no agent, so they are not listed here; find them in the Defender portal under Incidents and alerts."/>
+    <Border Grid.Row="3" Style="{StaticResource Surface}">
+      <DockPanel>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PaneHead}" Text="Details of the highlighted alert"/>
+        <DataGrid x:Name="AaDetailGrid" Style="{StaticResource Grid}">
+          <DataGrid.Columns>
+            <DataGridTextColumn Header="Section" Binding="{Binding Section}" Width="110" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Item" Binding="{Binding Item}" Width="1.1*" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Info" Binding="{Binding Info}" Width="3.5*" ElementStyle="{StaticResource Wrap}"/>
+          </DataGrid.Columns>
+        </DataGrid>
+      </DockPanel>
+    </Border>
+    <Border Grid.Row="4" Style="{StaticResource Footer}">
+      <TextBlock Style="{StaticResource Note}" Text="An alert is listed when it carries the agent as an entity, or names the Azure AI resource a Foundry agent runs on. Defender for AI Services alerts about model deployments name no agent, so they are not listed here; find them in the Defender portal under Incidents and alerts."/>
     </Border>
   </Grid>
 </Window>
@@ -8811,7 +10815,7 @@ function Update-AgentAlertsWindow {
     $summary.Text = ("Last {0} days, {1}: {2} alert(s) on {3} agent(s): {4} high, {5} medium, {6} low, {7} informational." -f $days, $scope, $inPeriod.Count,
         @($inPeriod | ForEach-Object { if ($_.AgentId) { $_.AgentId } else { $_.Agent } } | Get-Distinct).Count, (& $by 'High'), (& $by 'Medium'), (& $by 'Low'), (& $by 'Informational'))
     $outside = @($inPeriod | Where-Object { -not $_.InInventory }).Count
-    $note.Text = if ($shown.Count) { "{0} alert(s) shown.{1}" -f $shown.Count, $(if ($outside) { " $outside name an agent Defender's inventory does not list." } else { '' }) } else { 'No alert matches this period and these filters.' }
+    $note.Text = if ($shown.Count) { "{0} alert(s) shown.{1}" -f $shown.Count, $(if ($outside) { " $outside name an agent Defender's inventory does not list." } else { '' }) } elseif ($script:aaState.OnlyIds.Count) { "No alert on $scope matches this period and these filters. Clear the selection on All agents to cover every agent." } else { 'No alert matches this period and these filters.' }
     if ($shown.Count) { $grid.SelectedIndex = 0 }
     $detail.ItemsSource = @(if ($grid.SelectedItem) { Get-AgentAlertDetailRows $grid.SelectedItem })
     $Window.FindName('BtnAaOpen').IsEnabled = [bool]($grid.SelectedItem -and $grid.SelectedItem.Link)
@@ -8820,7 +10824,7 @@ function Update-AgentAlertsWindow {
 
 function New-AgentAlertsWindow {
     param([System.Windows.Window]$Owner, [object[]]$Packages, [string[]]$OnlyIds, [int]$Days = 30)
-    $d = [Windows.Markup.XamlReader]::Parse($AgentAlertsXaml)
+    $d = (New-XamlWindow $AgentAlertsXaml)
     if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
     $script:aaWindow = $d
     $script:aaState = @{ Packages = @($Packages); OnlyIds = @($OnlyIds | Where-Object { $_ }) }
@@ -8860,83 +10864,435 @@ function New-AgentAlertsWindow {
     $d
 }
 
+$RequestsXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Requests" Width="1320" Height="800" MinWidth="980" MinHeight="540" ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource Canvas}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+  <Grid>
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <Border Style="{StaticResource PageHead}">
+      <StackPanel>
+        <TextBlock Style="{StaticResource PageTitle}" Text="Requests"/>
+        <TextBlock Style="{StaticResource PageLead}" Text="Agents waiting for an administrator: to be published, updated or activated, or for people to get access."/>
+        <ContentControl Style="{StaticResource Summary}"><TextBlock x:Name="RqSummary" Style="{StaticResource SummaryText}" Text="Loading..."/></ContentControl>
+      </StackPanel>
+    </Border>
+    <Border Grid.Row="1" Style="{StaticResource Toolbar}">
+      <DockPanel>
+        <Button x:Name="BtnRqExport" Content="Export" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Save the rows shown as CSV or JSON."/>
+        <Button x:Name="BtnRqLoad" Content="Refresh" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Read the pending requests again."/>
+        <TextBox x:Name="RqSearch" DockPanel.Dock="Right" Width="210" Margin="12,0,0,0" Tag="Search" ToolTip="Show only rows whose agent, request, platform, publisher, requester or description contains this text."/>
+        <TextBlock x:Name="RqNote" Style="{StaticResource Note}"/>
+      </DockPanel>
+    </Border>
+    <Border Grid.Row="2" Style="{StaticResource Surface}">
+      <DataGrid x:Name="RqGrid" Style="{StaticResource Grid}" SelectionMode="Extended">
+        <DataGrid.Columns>
+          <DataGridTextColumn Header="Agent" Binding="{Binding Name}" Width="1.4*" MinWidth="130" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Request" Binding="{Binding Request}" Width="90" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Version" Binding="{Binding Version}" Width="80" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Platform" Binding="{Binding Platform}" Width="1*" MinWidth="100" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Publisher" Binding="{Binding Publisher}" Width="1*" MinWidth="100" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Requested by" Binding="{Binding RequestedBy}" Width="1.4*" MinWidth="130" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Last changed" Binding="{Binding Changed, StringFormat=yyyy-MM-dd HH:mm}" Width="130" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Description" Binding="{Binding Description}" Width="2*" MinWidth="150" ElementStyle="{StaticResource Wrap}"/>
+        </DataGrid.Columns>
+      </DataGrid>
+    </Border>
+    <Border Grid.Row="3" Style="{StaticResource Footer}">
+      <DockPanel>
+        <Button x:Name="BtnRqApprove" Content="Approve..." DockPanel.Dock="Right" Style="{DynamicResource BtnAccent}" MinWidth="110" Margin="10,0,0,0" IsEnabled="False" ToolTip="Approve the selected requests. You choose the policy template and who can use the agents."/>
+        <Button x:Name="BtnRqReject" Content="Reject..." DockPanel.Dock="Right" Style="{DynamicResource BtnDanger}" MinWidth="110" Margin="10,0,0,0" IsEnabled="False" ToolTip="Reject the selected requests to publish or update an agent."/>
+        <Button x:Name="BtnRqAdmin" Content="Open admin center" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="10,0,0,0" ToolTip="Open the Microsoft 365 admin center in the browser. Go to Agents > All agents > Requests to see everything a request asks for."/>
+        <TextBlock Style="{StaticResource Note}" Text="Neither answer can be undone here. Before you approve, open the request in the admin center to see the permissions and data the agent asks for: the API does not return them."/>
+      </DockPanel>
+    </Border>
+  </Grid>
+</Window>
+'@
+
+function Select-RequestRows {
+    param([object[]]$Rows, [string]$Text)
+    $q = ([string]$Text).Trim()
+    @($Rows | Where-Object { $_ -and (-not $q -or (($_.Name, $_.Request, $_.Platform, $_.Publisher, $_.RequestedBy, $_.Description, $_.Id) -join ' ').IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0) })
+}
+
+function Get-RequestSummaryText {
+    param([object[]]$Rows)
+    $rows = @($Rows | Where-Object { $_ })
+    if (-not $rows.Count) { return 'Nothing is waiting for an administrator.' }
+    '{0} request(s) waiting: {1}.' -f $rows.Count, (@($rows | Group-Object Request | Sort-Object Count -Descending | ForEach-Object { '{0} to {1}' -f $_.Count, $(if ($_.Name -eq 'Access') { 'get access' } else { $_.Name.ToLowerInvariant() }) }) -join ', ')
+}
+
+# Fill the page from the requests it holds, or read them first (-Load).
+function Update-RequestsWindow {
+    param([System.Windows.Window]$Window, [switch]$Load)
+    $note = $Window.FindName('RqNote'); $grid = $Window.FindName('RqGrid'); $btn = $Window.FindName('BtnRqLoad')
+    if ($Load) {
+        try {
+            $btn.IsEnabled = $false; $Window.Cursor = [Windows.Input.Cursors]::Wait
+            & (New-UiPump -Note $note -Dispatcher $Window.Dispatcher) 'Reading the pending requests...'
+            $Window.Tag = [pscustomobject]@{ Rows = @(Get-AgentRequests) }
+        } catch { $note.Text = 'Could not read the requests: ' + $_.Exception.Message; return }
+        finally { $btn.IsEnabled = $true; $Window.Cursor = $null }
+    }
+    if (-not $Window.Tag) { $grid.ItemsSource = @(); $note.Text = 'Not loaded yet. Press Refresh.'; Update-RequestButtons -Window $Window; return }
+    $shown = @(Select-RequestRows -Rows $Window.Tag.Rows -Text $Window.FindName('RqSearch').Text)
+    $grid.ItemsSource = $shown
+    $Window.FindName('RqSummary').Text = Get-RequestSummaryText $Window.Tag.Rows
+    $note.Text = if ($shown.Count) { "$($shown.Count) row(s). Select one or more to answer them." } elseif ($Window.Tag.Rows.Count) { 'Nothing matches this search.' } else { '' }
+    Update-RequestButtons -Window $Window
+}
+
+function Update-RequestButtons {
+    param([System.Windows.Window]$Window)
+    $sel = @($Window.FindName('RqGrid').SelectedItems)
+    $Window.FindName('BtnRqApprove').IsEnabled = $sel.Count -gt 0
+    $reject = $Window.FindName('BtnRqReject')
+    $can = @($sel | Where-Object { $_.Kind -in 'publish', 'update' }).Count
+    $reject.IsEnabled = $can -gt 0
+    $reject.ToolTip = if ($sel.Count -and -not $can) { 'The API can reject only a request to publish or update an agent. Reject this one in the Microsoft 365 admin center.' } else { 'Reject the selected requests to publish or update an agent.' }
+}
+
+# Ask how to answer the selected requests, answer them and read the list again. The result log goes to the console's log folder.
+function Invoke-RequestAnswer {
+    param([System.Windows.Window]$Window, [ValidateSet('approve', 'reject')][string]$Decision)
+    $note = $Window.FindName('RqNote')
+    $sel = @($Window.FindName('RqGrid').SelectedItems)
+    $ready = @(if ($Decision -eq 'reject') { $sel | Where-Object { $_.Kind -in 'publish', 'update' } } else { $sel })
+    if (-not $ready.Count) { return }
+    $templates = @()
+    if ($Decision -eq 'approve' -and @($ready | Where-Object { $_.Kind -ne 'access' }).Count) {
+        try { $templates = @(Get-PolicyTemplates) } catch { $note.Text = 'Could not read the policy templates: ' + $_.Exception.Message; return }
+    }
+    $choice = Read-RequestChoice -Requests $ready -Decision $Decision -Templates $templates -Owner $script:w
+    if (-not $choice) { $note.Text = 'Cancelled.'; return }
+    & $script:ctx.NewLogPath "$Decision-request"
+    $Window.Cursor = [Windows.Input.Cursors]::Wait
+    try {
+        & (New-UiPump -Note $note -Dispatcher $Window.Dispatcher) ('{0} {1} request(s)...' -f $(if ($Decision -eq 'approve') { 'Approving' } else { 'Rejecting' }), $ready.Count)
+        $log = @(Invoke-RequestDecision -Requests $ready -Decision $Decision -PolicyTemplate $choice.Template -Audience $choice.To -Principals $choice.Entities -Note $choice.Comment -PassThru)
+    } finally { $Window.Cursor = $null }
+    $script:ctx.LastRun = @()   # an answer cannot be undone, so Undo last run must not offer an older run in its place
+    Update-RequestsWindow -Window $Window -Load
+    $done = @($log | Where-Object { $_.Result -eq 'Done' }).Count; $left = @($log | Where-Object { $_.Result -in 'Failed', 'Skipped' })
+    $note.Text = '{0} {1}, {2} not. {3}Log: {4}' -f $done, $(if ($Decision -eq 'approve') { 'approved' } else { 'rejected' }), $left.Count, $(if ($done -and $Decision -eq 'approve') { 'Press Refresh catalog at the top to see the agents. ' } else { '' }), $script:OutFile
+    if ($left.Count) { [void][Windows.MessageBox]::Show("$($left.Count) request(s) were not answered:`n`n$(@($left | Select-Object -First 8 | ForEach-Object { "$($_.DisplayName): $($_.Error)" }) -join "`n`n")", 'Requests', 'OK', 'Warning') }
+}
+
+function New-RequestsWindow {
+    param([System.Windows.Window]$Owner)
+    $d = (New-XamlWindow $RequestsXaml)
+    if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
+    $script:rqWindow = $d
+    $d.FindName('BtnRqLoad').Add_Click({ Update-RequestsWindow -Window $script:rqWindow -Load })
+    Register-TypingPause $d.FindName('RqSearch') { Update-RequestsWindow -Window $script:rqWindow }
+    $d.FindName('RqGrid').Add_SelectionChanged({ Update-RequestButtons -Window $script:rqWindow })
+    $d.FindName('BtnRqApprove').Add_Click({ Invoke-RequestAnswer -Window $script:rqWindow -Decision approve })
+    $d.FindName('BtnRqReject').Add_Click({ Invoke-RequestAnswer -Window $script:rqWindow -Decision reject })
+    $d.FindName('BtnRqAdmin').Add_Click({ Start-Process $script:AdminCenterPage })
+    $d.FindName('BtnRqExport').Add_Click({
+        $shown = @($script:rqWindow.FindName('RqGrid').ItemsSource)
+        if ($shown.Count -eq 0) { return }
+        $dlg = New-Object Microsoft.Win32.SaveFileDialog
+        $dlg.Filter = 'CSV (*.csv)|*.csv|JSON (*.json)|*.json'; $dlg.FileName = 'agent-requests.csv'
+        if (-not $dlg.ShowDialog()) { return }
+        Export-Rows -Rows @(ConvertTo-RequestExportRows $shown) -Path $dlg.FileName
+    })
+    $d
+}
+
+$ToolCatalogXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Plugins and skills" Width="1320" Height="800" MinWidth="980" MinHeight="540" ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource Canvas}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+  <Grid>
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="220"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <Border Style="{StaticResource PageHead}">
+      <StackPanel>
+        <TextBlock Style="{StaticResource PageTitle}" Text="Plugins and skills"/>
+        <TextBlock Style="{StaticResource PageLead}" Text="Plugins, skills and MCP servers in your catalog, and those of local agents on devices."/>
+        <ContentControl Style="{StaticResource Summary}"><TextBlock x:Name="TcSummary" Style="{StaticResource SummaryText}" Text="Loading..."/></ContentControl>
+      </StackPanel>
+    </Border>
+    <Border Grid.Row="1" Style="{StaticResource Toolbar}">
+      <DockPanel>
+        <Button x:Name="BtnTcExport" Content="Export" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Save the rows shown as CSV or JSON."/>
+        <Button x:Name="BtnTcLoad" Content="Refresh" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Read the catalog and the device records again."/>
+        <TextBox x:Name="TcSearch" DockPanel.Dock="Right" Width="210" Margin="12,0,0,0" Tag="Search" ToolTip="Show only rows whose name, publisher, agent, description, address or device contains this text."/>
+        <ComboBox x:Name="TcShowBox" DockPanel.Dock="Right" SelectedIndex="0" Width="180" VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="Which rows to show.">
+          <ComboBoxItem Content="Everything" Tag="All"/><ComboBoxItem Content="In the catalog" Tag="Catalog"/><ComboBoxItem Content="On devices" Tag="Device"/><ComboBoxItem Content="Servers not in registry" Tag="Unregistered"/><ComboBoxItem Content="Blocked" Tag="Blocked"/><ComboBoxItem Content="Can be blocked here" Tag="Here"/>
+        </ComboBox>
+        <ComboBox x:Name="TcKindBox" DockPanel.Dock="Right" SelectedIndex="0" Width="140" VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="Which kind to show.">
+          <ComboBoxItem Content="All kinds" Tag="All"/><ComboBoxItem Content="Plugins" Tag="Plugin"/><ComboBoxItem Content="Skills" Tag="Skill"/><ComboBoxItem Content="MCP servers" Tag="McpServer"/>
+        </ComboBox>
+        <TextBlock x:Name="TcNote" Style="{StaticResource Note}"/>
+      </DockPanel>
+    </Border>
+    <Border Grid.Row="2" Style="{StaticResource Surface}">
+      <DataGrid x:Name="TcGrid" Style="{StaticResource Grid}" SelectionMode="Extended">
+        <DataGrid.Columns>
+          <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="1.7*" MinWidth="122" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Kind" Binding="{Binding Kind}" Width="88" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Publisher" Binding="{Binding Publisher}" Width="1.2*" MinWidth="85" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="From" Binding="{Binding From}" Width="1.1*" MinWidth="90" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Where" Binding="{Binding Where}" Width="106" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="In the registry" Binding="{Binding Registry}" Width="105" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Holds an agent" Binding="{Binding HoldsAgent}" Width="112" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Available to" Binding="{Binding AvailableTo}" Width="105" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="112">
+            <DataGridTextColumn.ElementStyle>
+              <Style TargetType="TextBlock">
+                <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="VerticalAlignment" Value="Top"/><Setter Property="Padding" Value="0,6"/>
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding Status}" Value="Blocked"><Setter Property="Foreground" Value="{DynamicResource DangerText}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding Status}" Value="Available"><Setter Property="Foreground" Value="{DynamicResource SuccessText}"/></DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </DataGridTextColumn.ElementStyle>
+          </DataGridTextColumn>
+          <DataGridTextColumn Header="Block from" Binding="{Binding BlockFrom}" Width="1.2*" MinWidth="86" ElementStyle="{StaticResource Wrap}"/>
+        </DataGrid.Columns>
+      </DataGrid>
+    </Border>
+    <Border Grid.Row="3" Style="{StaticResource Surface}">
+      <DockPanel>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PaneHead}" Text="Details of the highlighted row"/>
+        <DataGrid x:Name="TcDetailGrid" Style="{StaticResource Grid}">
+          <DataGrid.Columns>
+            <DataGridTextColumn Header="Section" Binding="{Binding Section}" Width="110" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Item" Binding="{Binding Item}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Info" Binding="{Binding Info}" Width="3.5*" ElementStyle="{StaticResource Wrap}"/>
+          </DataGrid.Columns>
+        </DataGrid>
+      </DockPanel>
+    </Border>
+    <Border Grid.Row="4" Style="{StaticResource Footer}">
+      <DockPanel>
+        <Button x:Name="BtnTcBlock" Content="Block..." DockPanel.Dock="Right" Style="{DynamicResource BtnDanger}" MinWidth="110" Margin="10,0,0,0" IsEnabled="False" ToolTip="Block the selected packages for everyone. Only packages that hold a Copilot agent can be blocked here."/>
+        <Button x:Name="BtnTcUnblock" Content="Unblock..." DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="10,0,0,0" IsEnabled="False" ToolTip="Unblock the selected packages. Only packages that hold a Copilot agent can be unblocked here."/>
+        <Button x:Name="BtnTcGo" Content="Show on Tools" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="10,0,0,0" IsEnabled="False" ToolTip="Open the page that can act on the highlighted row."/>
+        <Button x:Name="BtnTcAdmin" Content="Open admin center" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="10,0,0,0" ToolTip="Open the Microsoft 365 admin center in the browser. Go to Agents > Tools to block, uninstall or limit a plugin, skill or MCP server."/>
+        <TextBlock Style="{StaticResource Note}" Text="Block works on packages that hold a Copilot agent and covers the whole package. The API refuses every other plugin, skill and MCP server: block those under Agents > Tools in the Microsoft 365 admin center."/>
+      </DockPanel>
+    </Border>
+  </Grid>
+</Window>
+'@
+
+# Fill the page from the rows it holds, or read them first (-Load). A device read that fails leaves the catalog rows in place.
+function Update-ToolCatalogWindow {
+    param([System.Windows.Window]$Window, [switch]$Load)
+    $note = $Window.FindName('TcNote'); $grid = $Window.FindName('TcGrid'); $btn = $Window.FindName('BtnTcLoad')
+    if ($Load) {
+        try {
+            $btn.IsEnabled = $false; $Window.Cursor = [Windows.Input.Cursors]::Wait
+            $pump = New-UiPump -Note $note -Dispatcher $Window.Dispatcher
+            $rows = @(Get-CatalogTools -OnStatus $pump); $problem = ''
+            try { $rows += @(Get-LocalTools -Catalog $rows -OnStatus $pump) } catch { $problem = 'Skills, plugins and MCP servers on devices could not be read: ' + $_.Exception.Message }
+            $Window.Tag = [pscustomobject]@{ Rows = $rows; Problem = $problem }
+        } catch {
+            $note.Text = 'Could not read the catalog: ' + $_.Exception.Message
+            return
+        } finally { $btn.IsEnabled = $true; $Window.Cursor = $null }
+    }
+    $data = $Window.Tag
+    if (-not $data) { $grid.ItemsSource = @(); $note.Text = 'Not loaded yet. Press Refresh.'; Update-ToolCatalogButtons -Window $Window; return }
+    # A block made on All agents, or undone, shows here too
+    if ($script:ctx) { foreach ($r in $data.Rows) { $agent = if ($r.Id) { $script:ctx.RowById[$r.Id] }; if ($agent) { $r.Status = if ($agent.IsBlocked) { 'Blocked' } else { 'Available' } } } }
+    $kept = $grid.SelectedItem
+    $shown = @(Select-ToolRows -Rows $data.Rows -Kind ([string]$Window.FindName('TcKindBox').SelectedItem.Tag) -Show ([string]$Window.FindName('TcShowBox').SelectedItem.Tag) -Text $Window.FindName('TcSearch').Text)
+    $grid.ItemsSource = $shown
+    $Window.FindName('TcSummary').Text = Get-ToolSummaryText $data.Rows
+    $note.Text = if ($data.Problem) { $data.Problem } elseif ($shown.Count) { '{0} row(s). Details of the highlighted one are below.' -f $shown.Count } else { 'Nothing matches this filter.' }
+    if ($shown.Count) { $grid.SelectedItem = if ($kept -and $shown -contains $kept) { $kept } else { $shown[0] } }
+    Update-ToolCatalogDetail -Window $Window
+}
+
+# The highlighted row's details at once, and what its package holds shortly after, so moving through the list reads nothing.
+function Update-ToolCatalogDetail {
+    param([System.Windows.Window]$Window)
+    $row = $Window.FindName('TcGrid').SelectedItem
+    $script:tcTimer.Stop()
+    $Window.FindName('TcDetailGrid').ItemsSource = @(if ($row) { Get-ToolDetailRows $row })
+    if ($row -and -not $row.Local -and $null -eq $row.Contents) { $script:tcTimer.Start() }
+    Update-ToolCatalogButtons -Window $Window
+}
+
+function Read-ToolCatalogContents {
+    param([System.Windows.Window]$Window)
+    $row = $Window.FindName('TcGrid').SelectedItem
+    if (-not $row -or $row.Local -or $null -ne $row.Contents) { return }
+    try { $row.Contents = @(Get-CatalogToolContents (Invoke-Graph -Uri (Get-PackageUri -Id $row.Id))) }
+    catch { $Window.FindName('TcNote').Text = "Could not read what $($row.Name) holds: $($_.Exception.Message)"; return }
+    $Window.FindName('TcDetailGrid').ItemsSource = @(Get-ToolDetailRows $row)
+}
+
+function Update-ToolCatalogButtons {
+    param([System.Windows.Window]$Window)
+    $grid = $Window.FindName('TcGrid'); $sel = @($grid.SelectedItems); $ok = @($sel | Where-Object { -not $_.CanBlock }); $row = $grid.SelectedItem
+    $block = $Window.FindName('BtnTcBlock'); $unblock = $Window.FindName('BtnTcUnblock'); $go = $Window.FindName('BtnTcGo')
+    $block.IsEnabled = @($ok | Where-Object { $_.Status -ne 'Blocked' }).Count -gt 0
+    $unblock.IsEnabled = @($ok | Where-Object { $_.Status -eq 'Blocked' }).Count -gt 0
+    $why = if ($sel.Count -and -not $ok.Count) { [string]$sel[0].CanBlock } else { '' }
+    $block.ToolTip = if ($why) { "Cannot be blocked here. $why" } else { 'Block the selected packages for everyone: the agent and the skills each one holds.' }
+    $unblock.ToolTip = if ($why) { "Cannot be unblocked here. $why" } else { 'Unblock the selected packages.' }
+    $go.Content = if ($row -and $row.Local) { 'Show on Shadow AI' } else { 'Show on Tools' }
+    $go.IsEnabled = [bool]($row -and ($row.Local -or $row.Kind -eq 'MCP server'))
+    $go.ToolTip = if ($row -and $row.Local) { 'Open Shadow AI on this device, where the tool that uses this can be blocked.' } else { 'Open Tools for this MCP server, where it can be blocked for chosen agents.' }
+}
+
+# Block or unblock the selected packages with the console's own action: it asks first, writes a log, and Undo last run reverses it.
+function Invoke-ToolCatalogBlock {
+    param([System.Windows.Window]$Window, [ValidateSet('Block', 'Unblock')][string]$Verb)
+    $sel = @($Window.FindName('TcGrid').SelectedItems)
+    $ready = @($sel | Where-Object { -not $_.CanBlock -and ($_.Status -eq 'Blocked') -eq ($Verb -eq 'Unblock') })
+    $agents = @($ready | ForEach-Object { $script:ctx.RowById[$_.Id] } | Where-Object { $_ })
+    if (-not $agents.Count) {
+        [void][Windows.MessageBox]::Show($(if ($ready.Count) { 'The console has not loaded these packages. Press Refresh catalog at the top, then try again.' } else { "None of the selected rows can be $($Verb.ToLowerInvariant())ed here." }), $Verb, 'OK', 'Information')
+        return
+    }
+    & $script:ctx.Apply $Verb $agents
+    Update-ToolCatalogWindow -Window $Window
+    $left = $sel.Count - $agents.Count
+    if ($left -gt 0) { $Window.FindName('TcNote').Text = "$left selected row(s) were left out: they cannot be $($Verb.ToLowerInvariant())ed here, or already are." }
+}
+
+# The tool on the same device that uses a local skill, plugin or MCP server. A folder that several tools read names its own tool first.
+function Find-LocalToolOwner {
+    param([object]$Row, [object[]]$Tools)
+    $here = @($Tools | Where-Object { $_ -and $_.Device -eq $Row.Device })
+    foreach ($key in @($Row.ToolKeys)) { foreach ($t in $here) { if ($t.ToolKey -eq $key) { return $t } } }
+}
+
+# Open the page that can act on the highlighted row: Tools for an MCP server, Shadow AI for something on a device.
+function Show-ToolCatalogTarget {
+    param([object]$Row)
+    if (-not $Row) { return }
+    if ($Row.Local) {
+        Show-ShellPage 'shadow'
+        if (-not $script:epWindow.Tag) { return }   # the page says why it could not be read
+        $grid = $script:epWindow.FindName('EpGrid')
+        $tool = Find-LocalToolOwner -Row $Row -Tools @($script:epWindow.Tag.Rows)
+        if (-not $tool) {
+            $grid.SelectedItem = $null
+            [void][Windows.MessageBox]::Show("Shadow AI lists no tool on $($Row.Device) that uses $($Row.Name), so there is nothing to block for it. The tool may have been removed, or only its files were seen.", 'Shadow AI', 'OK', 'Information')
+            return
+        }
+        if (@($grid.ItemsSource) -notcontains $tool) { $script:epWindow.FindName('EpRiskyOnly').IsChecked = $false; Update-EndpointAiWindow -Window $script:epWindow }
+        $grid.SelectedItem = $tool; $grid.ScrollIntoView($tool)
+        return
+    }
+    Show-ShellPage 'tools'
+    $known = @(if ($script:mcWindow.Tag) { $script:mcWindow.Tag.Rows | Where-Object { ([string]$_.Server).IndexOf($Row.Name, [StringComparison]::OrdinalIgnoreCase) -ge 0 } })
+    if ($known.Count) { $script:mcWindow.FindName('McSearch').Text = $Row.Name }
+    else { [void][Windows.MessageBox]::Show("No agent has a permission for $($Row.Name), has it set up or has called it in the last 30 days, so Tools has nothing to block for it.", 'Tools', 'OK', 'Information') }
+}
+
+function New-ToolCatalogWindow {
+    param([System.Windows.Window]$Owner)
+    $d = (New-XamlWindow $ToolCatalogXaml)
+    if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
+    $script:tcWindow = $d
+    $script:tcTimer = New-Object Windows.Threading.DispatcherTimer
+    $script:tcTimer.Interval = [TimeSpan]::FromMilliseconds(350)
+    $script:tcTimer.Add_Tick({ $script:tcTimer.Stop(); Read-ToolCatalogContents -Window $script:tcWindow })
+    $d.FindName('BtnTcLoad').Add_Click({ Update-ToolCatalogWindow -Window $script:tcWindow -Load })
+    foreach ($b in 'TcKindBox', 'TcShowBox') { $d.FindName($b).Add_SelectionChanged({ Update-ToolCatalogWindow -Window $script:tcWindow }) }
+    Register-TypingPause $d.FindName('TcSearch') { Update-ToolCatalogWindow -Window $script:tcWindow }
+    $d.FindName('TcGrid').Add_SelectionChanged({ Update-ToolCatalogDetail -Window $script:tcWindow })
+    $d.FindName('BtnTcBlock').Add_Click({ Invoke-ToolCatalogBlock -Window $script:tcWindow -Verb Block })
+    $d.FindName('BtnTcUnblock').Add_Click({ Invoke-ToolCatalogBlock -Window $script:tcWindow -Verb Unblock })
+    $d.FindName('BtnTcGo').Add_Click({ Show-ToolCatalogTarget $script:tcWindow.FindName('TcGrid').SelectedItem })
+    $d.FindName('BtnTcAdmin').Add_Click({ Start-Process $script:AdminCenterPage })
+    $d.FindName('BtnTcExport').Add_Click({
+        $shown = @($script:tcWindow.FindName('TcGrid').ItemsSource)
+        if ($shown.Count -eq 0) { return }
+        $dlg = New-Object Microsoft.Win32.SaveFileDialog
+        $dlg.Filter = 'CSV (*.csv)|*.csv|JSON (*.json)|*.json'; $dlg.FileName = 'plugins-and-skills.csv'
+        if (-not $dlg.ShowDialog()) { return }
+        Export-Rows -Rows @(ConvertTo-ToolExportRows $shown) -Path $dlg.FileName
+    })
+    $d.Add_ContentRendered({ if (-not $script:tcWindow.Tag) { Update-ToolCatalogWindow -Window $script:tcWindow -Load } })
+    $d
+}
+
 $McpAccessXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="MCP access" Width="1320" Height="800" MinWidth="980" MinHeight="540" ShowInTaskbar="False"
-        WindowStartupLocation="CenterOwner" Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
-  <Window.Resources>
-    <Style x:Key="Wrap" TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="Padding" Value="0,6"/></Style>
-    <Style x:Key="Grid" TargetType="DataGrid">
-      <Setter Property="AutoGenerateColumns" Value="False"/><Setter Property="IsReadOnly" Value="True"/><Setter Property="HeadersVisibility" Value="Column"/>
-      <Setter Property="GridLinesVisibility" Value="Horizontal"/><Setter Property="HorizontalGridLinesBrush" Value="#F0F1F3"/><Setter Property="BorderThickness" Value="0"/>
-      <Setter Property="Background" Value="White"/><Setter Property="RowHeaderWidth" Value="0"/><Setter Property="CanUserAddRows" Value="False"/>
-      <Setter Property="SelectionMode" Value="Single"/>
-    </Style>
-  </Window.Resources>
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource Canvas}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <Grid>
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="220"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-    <Border Background="White" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1" Padding="24,14">
+    <Border Style="{StaticResource PageHead}">
       <StackPanel>
-        <TextBlock FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Text="MCP servers and tools used by agents"/>
-        <TextBlock x:Name="McSummary" Foreground="#4B5563" Margin="0,2,0,0" TextWrapping="Wrap" Text="Loading..."/>
+        <TextBlock Style="{StaticResource PageTitle}" Text="Tools"/>
+        <TextBlock Style="{StaticResource PageLead}" Text="MCP servers and tools used by agents: which servers each agent may reach, has set up and calls."/>
+        <ContentControl Style="{StaticResource Summary}"><TextBlock x:Name="McSummary" Style="{StaticResource SummaryText}" Text="Loading..."/></ContentControl>
       </StackPanel>
     </Border>
-    <Border Grid.Row="1" Padding="16,10" Background="#F9FAFB" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1">
+    <Border Grid.Row="1" Style="{StaticResource Toolbar}">
       <DockPanel>
         <Button x:Name="BtnMcExport" Content="Export" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Save the rows shown as CSV or JSON."/>
         <Button x:Name="BtnMcLoad" Content="Refresh" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Read the permissions, the agents' MCP servers, the tool calls and the Conditional Access policies again."/>
-        <TextBox x:Name="McSearch" DockPanel.Dock="Right" Width="180" Height="30" Margin="12,0,0,0" VerticalContentAlignment="Center" ToolTip="Show only rows whose agent, server, tools, permission or block contains this text."/>
+        <TextBox x:Name="McSearch" DockPanel.Dock="Right" Width="210" Margin="12,0,0,0" Tag="Search" ToolTip="Show only rows whose agent, server, tools, permission or block contains this text."/>
         <ComboBox x:Name="McShowBox" DockPanel.Dock="Right" SelectedIndex="0" Width="210" VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="Which rows to show.">
           <ComboBoxItem Content="Everything" Tag="All"/><ComboBoxItem Content="Permission, but not used" Tag="Unused"/><ComboBoxItem Content="Used in this period" Tag="Used"/><ComboBoxItem Content="Blocked or report-only" Tag="Blocked"/>
         </ComboBox>
         <ComboBox x:Name="McDaysBox" DockPanel.Dock="Right" SelectedIndex="2" Width="120" VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="The period for calls and for 'not used'. Defender keeps about 30 days.">
           <ComboBoxItem Content="Last 7 days" Tag="7"/><ComboBoxItem Content="Last 14 days" Tag="14"/><ComboBoxItem Content="Last 30 days" Tag="30"/>
         </ComboBox>
-        <TextBlock x:Name="McNote" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#4B5563"/>
+        <TextBlock x:Name="McNote" Style="{StaticResource Note}"/>
       </DockPanel>
     </Border>
-    <DataGrid x:Name="McGrid" Grid.Row="2" Style="{StaticResource Grid}" SelectionMode="Extended">
-      <DataGrid.Columns>
-        <DataGridTextColumn Header="Agent" Binding="{Binding Agent}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="MCP server" Binding="{Binding Server}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Permission" Binding="{Binding Permission}" Width="105" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridCheckBoxColumn Header="Set up" Binding="{Binding Declared, Mode=OneWay}" Width="66"/>
-        <DataGridTextColumn Header="Calls" Binding="{Binding Calls}" Width="58" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Last call" Binding="{Binding LastCall, StringFormat=yyyy-MM-dd HH:mm}" Width="125" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Tools called" Binding="{Binding Tools}" Width="1.6*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Block" Binding="{Binding Block}" Width="105">
-          <DataGridTextColumn.ElementStyle>
-            <Style TargetType="TextBlock">
-              <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#6B7280"/><Setter Property="VerticalAlignment" Value="Top"/><Setter Property="Padding" Value="0,6"/><Setter Property="TextWrapping" Value="Wrap"/>
-              <Style.Triggers>
-                <DataTrigger Binding="{Binding Block}" Value="Blocked"><Setter Property="Foreground" Value="#B91C1C"/></DataTrigger>
-                <DataTrigger Binding="{Binding Block}" Value="Partly blocked"><Setter Property="Foreground" Value="#B45309"/></DataTrigger>
-                <DataTrigger Binding="{Binding Block}" Value="Report-only"><Setter Property="Foreground" Value="#1D4ED8"/></DataTrigger>
-              </Style.Triggers>
-            </Style>
-          </DataGridTextColumn.ElementStyle>
-        </DataGridTextColumn>
-        <DataGridTextColumn Header="Note" Binding="{Binding Note}" Width="1.8*" ElementStyle="{StaticResource Wrap}"/>
-      </DataGrid.Columns>
-    </DataGrid>
-    <Border Grid.Row="3" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0">
-      <DataGrid x:Name="McDetailGrid" Style="{StaticResource Grid}">
+    <Border Grid.Row="2" Style="{StaticResource Surface}">
+      <DataGrid x:Name="McGrid" Style="{StaticResource Grid}" SelectionMode="Extended">
         <DataGrid.Columns>
-          <DataGridTextColumn Header="Section" Binding="{Binding Section}" Width="100" ElementStyle="{StaticResource Wrap}"/>
-          <DataGridTextColumn Header="Item" Binding="{Binding Item}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
-          <DataGridTextColumn Header="Info" Binding="{Binding Info}" Width="3.5*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Agent" Binding="{Binding Agent}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="MCP server" Binding="{Binding Server}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Permission" Binding="{Binding Permission}" Width="105" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridCheckBoxColumn Header="Set up" Binding="{Binding Declared, Mode=OneWay}" Width="66" ElementStyle="{StaticResource CellCheck}"/>
+          <DataGridTextColumn Header="Calls" Binding="{Binding Calls}" Width="58" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Last call" Binding="{Binding LastCall, StringFormat=yyyy-MM-dd HH:mm}" Width="125" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Tools called" Binding="{Binding Tools}" Width="1.6*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Block" Binding="{Binding Block}" Width="105">
+            <DataGridTextColumn.ElementStyle>
+              <Style TargetType="TextBlock">
+                <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="VerticalAlignment" Value="Top"/><Setter Property="Padding" Value="0,6"/><Setter Property="TextWrapping" Value="Wrap"/>
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding Block}" Value="Blocked"><Setter Property="Foreground" Value="{DynamicResource DangerText}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding Block}" Value="Partly blocked"><Setter Property="Foreground" Value="{DynamicResource Warning}"/></DataTrigger>
+                  <DataTrigger Binding="{Binding Block}" Value="Report-only"><Setter Property="Foreground" Value="{DynamicResource AccentDark}"/></DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </DataGridTextColumn.ElementStyle>
+          </DataGridTextColumn>
+          <DataGridTextColumn Header="Note" Binding="{Binding Note}" Width="1.8*" ElementStyle="{StaticResource Wrap}"/>
         </DataGrid.Columns>
       </DataGrid>
     </Border>
-    <Border Grid.Row="4" Background="White" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0" Padding="16,10">
+    <Border Grid.Row="3" Style="{StaticResource Surface}">
+      <DockPanel>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PaneHead}" Text="Details of the highlighted agent and server"/>
+        <DataGrid x:Name="McDetailGrid" Style="{StaticResource Grid}">
+          <DataGrid.Columns>
+            <DataGridTextColumn Header="Section" Binding="{Binding Section}" Width="100" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Item" Binding="{Binding Item}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Info" Binding="{Binding Info}" Width="3.5*" ElementStyle="{StaticResource Wrap}"/>
+          </DataGrid.Columns>
+        </DataGrid>
+      </DockPanel>
+    </Border>
+    <Border Grid.Row="4" Style="{StaticResource Footer}">
       <DockPanel>
         <Button x:Name="BtnMcBlock" Content="Block..." DockPanel.Dock="Right" Style="{DynamicResource BtnDanger}" MinWidth="110" Margin="10,0,0,0" IsEnabled="False" ToolTip="Block the selected agents from the selected MCP servers with a Conditional Access policy for each server."/>
         <Button x:Name="BtnMcReport" Content="Block in report-only..." DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="10,0,0,0" IsEnabled="False" ToolTip="Set the same block in report-only mode: nothing is blocked, and Entra's sign-in logs record what would have been."/>
         <Button x:Name="BtnMcUnblock" Content="Remove block" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="10,0,0,0" IsEnabled="False" ToolTip="Take the selected agents out of the block policies this tool made for those servers."/>
         <Button x:Name="BtnMcRemovePerm" Content="Remove permission..." DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="10,0,0,0" IsEnabled="False" ToolTip="Remove the selected agents' Entra permission for the selected servers, through the narrowest grant that reaches each agent."/>
         <Button x:Name="BtnMcSetServers" Content="Set servers..." DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="10,0,0,0" IsEnabled="False" ToolTip="Choose which MCP servers the agent of the highlighted row may use: grant the ones it lacks and remove the others."/>
-        <TextBlock TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#6B7280" Text="Registry status has no public API. A block is a Conditional Access policy for the chosen agents and server; it does not cover an agent acting for a signed-in person, or Copilot Studio agents (Power Platform connectors). Remove permission and Set servers change the agents' Entra grants."/>
+        <TextBlock Style="{StaticResource Note}" Text="Plugins and skills shows what is blocked for everyone. A block here is a Conditional Access policy for the chosen agents and server; it does not cover an agent acting for a signed-in person, or Copilot Studio agents (Power Platform connectors). Remove permission and Set servers change the agents' Entra grants."/>
       </DockPanel>
     </Border>
   </Grid>
@@ -8975,7 +11331,7 @@ function Update-McpAccessWindow {
         $days, $scope, $s.Servers, $s.Agents, $s.Granted, $s.GrantedUsed, $s.Unused, $s.Calls, $s.Blocked, $s.ReportOnly,
         $(if ($s.Others) { " $($s.Others) blueprint(s) or application(s) that are not catalog agents also hold MCP permissions." } else { '' }),
         $(if ($s.Connectors) { " $($s.Connectors) agent(s) reach MCP servers through Power Platform connectors." } else { '' }))
-    $note.Text = if ($shown.Count) { "{0} row(s). Select one or more to block, unblock or remove a permission; Set servers works on the highlighted agent, and the pane below explains it." -f $shown.Count } else { 'Nothing to show for this period and filter.' }
+    $note.Text = if ($shown.Count) { "{0} row(s). Select one or more to block, unblock or remove a permission; Set servers works on the highlighted agent, and the pane below explains it." -f $shown.Count } elseif ($script:mcpState.OnlyIds.Count) { "Nothing to show for $scope in this period and filter. Clear the selection on All agents to cover every agent." } else { 'Nothing to show for this period and filter.' }
     if ($shown.Count) { $grid.SelectedIndex = 0 }
     $detail.ItemsSource = @(if ($grid.SelectedItem) { Get-McpAccessDetailRows $grid.SelectedItem })
     Update-McpButtons -Window $Window
@@ -9071,21 +11427,21 @@ $McpServersXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Set MCP servers" Width="660" SizeToContent="Height" ResizeMode="NoResize" ShowInTaskbar="False"
-        WindowStartupLocation="CenterOwner" Background="White" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource Card}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <StackPanel Margin="28,24,28,22">
-    <TextBlock x:Name="Heading" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937" TextWrapping="Wrap"/>
-    <TextBlock Foreground="#4B5563" Margin="0,4,0,12" TextWrapping="Wrap" Text="Tick the MCP servers this agent may use. A ticked server it lacks is granted, and a server it holds that you untick is removed. The next step shows how each change is made, before anything changes."/>
+    <TextBlock x:Name="Heading" Style="{StaticResource DialogTitle}" TextWrapping="Wrap"/>
+    <TextBlock Foreground="{DynamicResource Muted}" Margin="0,4,0,12" TextWrapping="Wrap" Text="Tick the MCP servers this agent may use. A ticked server it lacks is granted, and a server it holds that you untick is removed. The next step shows how each change is made, before anything changes."/>
     <Grid Margin="10,0,10,4">
       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="130"/><ColumnDefinition Width="60"/><ColumnDefinition Width="100"/></Grid.ColumnDefinitions>
-      <TextBlock Text="MCP server" Foreground="#6B7280" FontSize="12"/>
-      <TextBlock Grid.Column="1" Text="Permission now" Foreground="#6B7280" FontSize="12"/>
-      <TextBlock Grid.Column="2" Text="Set up" Foreground="#6B7280" FontSize="12"/>
-      <TextBlock Grid.Column="3" Text="Calls (30 days)" Foreground="#6B7280" FontSize="12"/>
+      <TextBlock Text="MCP server" Foreground="{DynamicResource Muted}" FontSize="12"/>
+      <TextBlock Grid.Column="1" Text="Permission now" Foreground="{DynamicResource Muted}" FontSize="12"/>
+      <TextBlock Grid.Column="2" Text="Set up" Foreground="{DynamicResource Muted}" FontSize="12"/>
+      <TextBlock Grid.Column="3" Text="Calls (30 days)" Foreground="{DynamicResource Muted}" FontSize="12"/>
     </Grid>
-    <Border BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="8" Background="#F9FAFB">
+    <Border BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="8" Background="{DynamicResource SurfaceAlt}">
       <ScrollViewer MaxHeight="340" VerticalScrollBarVisibility="Auto"><StackPanel x:Name="Servers" Margin="10,6"/></ScrollViewer>
     </Border>
-    <TextBlock x:Name="Note" Foreground="#6B7280" FontSize="12" Margin="0,10,0,0" TextWrapping="Wrap"/>
+    <TextBlock x:Name="Note" Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,10,0,0" TextWrapping="Wrap"/>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
       <Button x:Name="BtnCancel" Content="Cancel" Style="{DynamicResource Btn}" IsCancel="True" MinWidth="100" Margin="0,0,10,0"/>
       <Button x:Name="BtnOk" Content="Review changes..." Style="{DynamicResource BtnAccent}" MinWidth="150"/>
@@ -9098,7 +11454,7 @@ $McpServersXaml = @'
 # it sets the server up and its calls. A server with no application of its own can be removed but not granted.
 function New-McpServerDialog {
     param([string]$Agent, [object[]]$Entries, [System.Windows.Window]$Owner)
-    $d = [Windows.Markup.XamlReader]::Parse($McpServersXaml)
+    $d = (New-XamlWindow $McpServersXaml)
     if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
     $d.FindName('Heading').Text = "MCP servers for $Agent"
     $list = $d.FindName('Servers')
@@ -9113,7 +11469,7 @@ function New-McpServerDialog {
         $cells = @($e.Permission, $(if ($e.Declared) { 'Yes' } else { '' }), [string]$e.Calls)
         for ($i = 0; $i -lt $cells.Count; $i++) {
             $t = New-Object Windows.Controls.TextBlock
-            $t.Text = $cells[$i]; $t.Foreground = '#4B5563'
+            $t.Text = $cells[$i]; $t.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'Muted')
             [Windows.Controls.Grid]::SetColumn($t, $i + 1)
             [void]$g.Children.Add($t)
         }
@@ -9137,16 +11493,13 @@ $McpPlanXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Confirm the action" Width="1160" SizeToContent="Height" ResizeMode="NoResize" ShowInTaskbar="False"
-        WindowStartupLocation="CenterOwner" Background="White" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
-  <Window.Resources>
-    <Style x:Key="Wrap" TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="Padding" Value="0,5"/></Style>
-  </Window.Resources>
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource Card}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <StackPanel Margin="28,24,28,22">
-    <TextBlock Text="Confirm the MCP permission changes" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
-    <TextBlock x:Name="Message" Foreground="#4B5563" Margin="0,4,0,12" TextWrapping="Wrap"/>
-    <Border BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="8">
+    <TextBlock Text="Confirm the MCP permission changes" Style="{StaticResource DialogTitle}"/>
+    <TextBlock x:Name="Message" Foreground="{DynamicResource Muted}" Margin="0,4,0,12" TextWrapping="Wrap"/>
+    <Border BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="8">
       <DataGrid x:Name="Plan" MaxHeight="330" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column" GridLinesVisibility="Horizontal"
-                HorizontalGridLinesBrush="#F0F1F3" BorderThickness="0" Background="White" RowHeaderWidth="0" CanUserAddRows="False">
+                HorizontalGridLinesBrush="{DynamicResource GridLine}" BorderThickness="0" Background="{DynamicResource Card}" RowHeaderWidth="0" CanUserAddRows="False">
         <DataGrid.Columns>
           <DataGridTextColumn Header="Agent" Binding="{Binding Agent}" Width="1.1*" ElementStyle="{StaticResource Wrap}"/>
           <DataGridTextColumn Header="MCP server" Binding="{Binding Server}" Width="1.1*" ElementStyle="{StaticResource Wrap}"/>
@@ -9163,7 +11516,7 @@ $McpPlanXaml = @'
     <CheckBox x:Name="FromGrant" Margin="0,8,0,0" Visibility="Collapsed">
       <TextBlock TextWrapping="Wrap" Text="Take it out of the blueprint's own grant instead of what the blueprint passes on. A grant needs the Cloud Application Administrator or Application Administrator role; what a blueprint passes on needs Agent ID Administrator."/>
     </CheckBox>
-    <TextBlock x:Name="Notes" Foreground="#6B7280" FontSize="12" Margin="0,10,0,0" TextWrapping="Wrap"/>
+    <TextBlock x:Name="Notes" Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,10,0,0" TextWrapping="Wrap"/>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
       <Button x:Name="BtnCancel" Content="Cancel" Style="{DynamicResource Btn}" IsCancel="True" IsDefault="True" MinWidth="100" Margin="0,0,10,0"/>
       <Button x:Name="BtnOk" Style="{DynamicResource BtnDanger}" MinWidth="150"/>
@@ -9177,7 +11530,7 @@ $McpPlanXaml = @'
 # their blueprint; another plans with the blueprint's grant in place of its inheritance.
 function New-McpPlanDialog {
     param([object]$Context, [object[]]$RemoveRows, [object[]]$GrantRows, [System.Windows.Window]$Owner)
-    $d = [Windows.Markup.XamlReader]::Parse($McpPlanXaml)
+    $d = (New-XamlWindow $McpPlanXaml)
     if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
     $script:mcpPlanDialog = @{ Window = $d; Context = $Context; Remove = @($RemoveRows); Grant = @($GrantRows); Plan = @() }
     $script:mcpPlanDialog.Refresh = {
@@ -9272,7 +11625,7 @@ function Invoke-McpWindowPermission {
 
 function New-McpAccessWindow {
     param([System.Windows.Window]$Owner, [object[]]$Packages, [string[]]$OnlyIds, [int]$Days = 30)
-    $d = [Windows.Markup.XamlReader]::Parse($McpAccessXaml)
+    $d = (New-XamlWindow $McpAccessXaml)
     if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
     $script:mcWindow = $d
     $script:mcpState = @{ Packages = @($Packages); OnlyIds = @($OnlyIds | Where-Object { $_ }) }
@@ -9308,7 +11661,7 @@ function New-McpAccessWindow {
 
 function New-DetailWindow {
     param([object]$Row, [System.Windows.Window]$Owner)
-    $d = [Windows.Markup.XamlReader]::Parse($DetailXaml)
+    $d = (New-XamlWindow $DetailXaml)
     if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
     $d.FindName('Title').Text = $Row.Name
     $d.FindName('Subtitle').Text = 'Loading the full record...'
@@ -9328,6 +11681,16 @@ function New-DetailWindow {
         Update-AiActivityTab -Window $win -Row $script:detailState.Row
     })
     $d.FindName('BtnAiLoad').Add_Click({ Update-AiActivityTab -Window $script:detailState.Window -Row $script:detailState.Row -Load })
+    $d.FindName('BtnToolCalls').Add_Click({
+        $w = $script:detailState.Window; $note = $w.FindName('ToolNote')
+        try {
+            $w.FindName('BtnToolCalls').IsEnabled = $false; $w.Cursor = [Windows.Input.Cursors]::Wait
+            & (New-UiPump -Note $note -Dispatcher $w.Dispatcher) 'Reading the tools it called...'
+            Add-DetailToolCalls $script:detailState.Detail
+            Set-DetailWindowContent -Window $w -Detail $script:detailState.Detail
+        } catch { $note.Text = 'The tools it called could not be read: ' + $_.Exception.Message; $w.FindName('BtnToolCalls').IsEnabled = $true }
+        finally { $w.Cursor = $null }
+    })
     $d.FindName('AiRiskyOnly').Add_Click({ Update-AiActivityTab -Window $script:detailState.Window -Row $script:detailState.Row })
     $d.Add_ContentRendered({
         if ($script:detailState.Detail) { return }
@@ -9336,6 +11699,7 @@ function New-DetailWindow {
         try {
             $w.Cursor = [Windows.Input.Cursors]::Wait
             $script:detailState.Detail = Get-AgentDetail -Package $script:detailState.Row.Package
+            if (Test-HuntingCached 'toolsseen') { Add-DetailToolCalls $script:detailState.Detail }
             Set-DetailWindowContent -Window $w -Detail $script:detailState.Detail
         } catch {
             $w.FindName('Subtitle').Text = 'Could not read the record: ' + $_.Exception.Message
@@ -9422,12 +11786,14 @@ function Show-ColumnFilter {
     $text = New-Object Windows.Controls.TextBox; $text.Text = $f.Text; $text.ToolTip = 'Show rows whose value contains this text.'
     $list = New-Object Windows.Controls.StackPanel
     $scroll = New-Object Windows.Controls.ScrollViewer; $scroll.MaxHeight = 240; $scroll.VerticalScrollBarVisibility = 'Auto'; $scroll.Content = $list; $scroll.Margin = New-Object Windows.Thickness(0, 8, 0, 0)
-    $note = New-Object Windows.Controls.TextBlock; $note.TextWrapping = 'Wrap'; $note.Foreground = [Windows.Media.Brushes]::Gray; $note.FontSize = 11.5; $note.Margin = New-Object Windows.Thickness(0, 8, 0, 0)
+    $note = New-Object Windows.Controls.TextBlock; $note.TextWrapping = 'Wrap'; $note.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'Muted'); $note.FontSize = 12; $note.Margin = New-Object Windows.Thickness(0, 8, 0, 0)
     $clear = New-Object Windows.Controls.Button; $clear.Content = 'Clear this filter'; $clear.Style = $script:w.FindResource('BtnLink'); $clear.HorizontalAlignment = 'Left'; $clear.Margin = New-Object Windows.Thickness(0, 6, 0, 0)
     foreach ($el in $title, $text, $scroll, $note, $clear) { [void]$stack.Children.Add($el) }
 
     $box = New-Object Windows.Controls.Border
-    $box.Background = [Windows.Media.Brushes]::White; $box.BorderBrush = (New-Object Windows.Media.BrushConverter).ConvertFromString('#D1D5DB'); $box.BorderThickness = New-Object Windows.Thickness(1)
+    $box.Resources.MergedDictionaries.Add($script:ThemeBrushes); $box.BorderThickness = New-Object Windows.Thickness(1)
+    $box.SetResourceReference([Windows.Controls.Border]::BackgroundProperty, 'Card'); $box.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty, 'LineStrong')
+    $box.Effect = $script:w.FindResource('Shadow'); $box.Margin = New-Object Windows.Thickness(0, 2, 12, 12)
     $box.CornerRadius = New-Object Windows.CornerRadius(8); $box.Padding = New-Object Windows.Thickness(12); $box.Width = 300; $box.Child = $stack
     $pop.Child = $box
 
@@ -10238,10 +12604,27 @@ agents
           Owners, CreatedDateTime, LastUpdatedDateTime, AgentId, EntraAgentID, EntraBlueprintID, BotId
 | order by case(Severity == "High", 1, Severity == "Medium", 2, 3) asc, Events desc, Agent asc
 '@ },
+    [pscustomobject]@{ Category = 'Posture'; Name = 'Agent risk levels'
+                       Description = 'Defender''s risk level per agent with its three parts (exposure, blast radius, runtime), the indicators and alerts behind them and the security recommendations. Agents rated None, or on a platform Defender does not rate, are left out.'
+                       Query = @'
+// AgentRisk is not in Microsoft's schema reference; column_ifexists returns no rows where a tenant does not have it
+AgentsInfo
+| summarize arg_max(Timestamp, *) by AgentId
+| where tostring(LifecycleStatus) !~ "Deleted"
+| extend Risk = todynamic(column_ifexists("AgentRisk", "")), Raw = todynamic(RawAgentInfo)
+| extend Level = tostring(Risk.riskLevel)
+| where Level in~ ("high", "medium", "low")
+| mv-apply a = Risk.runtimeRisk.alerts on (summarize Alerts = make_set_if(tostring(a.displayName), isnotempty(tostring(a.displayName))))
+| mv-apply t = array_concat(coalesce(Risk.exposureRisk.riskRecommendations, dynamic([])), coalesce(Risk.blastRadiusRisk.riskRecommendations, dynamic([]))) on (summarize Recommendations = make_set_if(tostring(t["title"]), isnotempty(tostring(t["title"]))))
+| project Level, Agent = Name, Platform, Exposure = tostring(Risk.exposureRisk.riskLevel), BlastRadius = tostring(Risk.blastRadiusRisk.riskLevel), Runtime = tostring(Risk.runtimeRisk.riskLevel),
+          ExposureIndicators = Risk.exposureRisk.riskIndicators, BlastIndicators = Risk.blastRadiusRisk.riskIndicators, Alerts, Recommendations,
+          LastChanged = todatetime(Risk.riskLastModifiedDateTime), CatalogId = tostring(Raw.titleId), EntraAgentID, AgentId
+| order by case(Level =~ "high", 1, Level =~ "medium", 2, 3) asc, Agent asc
+'@ },
     [pscustomobject]@{ Category = 'Posture'; Name = 'Agent risk indicators'
                        Description = 'Defender''s posture risk indicators per agent from the exposure graph: active threat, weak instructions, privileged access, high autonomy and others. Agents that carry only "Published agent" are left out.'
                        Query = @'
-// Security Exposure Management keeps the indicators as flags on each agent's node; Defender's risk level and their severities are not in the data
+// Security Exposure Management keeps the indicators as flags on each agent's node; the query Agent risk levels has the level itself
 ExposureGraphNodes
 | where NodeLabel in ("ai-agent", "copilot-studio-ai-agent")
 | extend raw = todynamic(NodeProperties).rawData
@@ -10697,49 +13080,50 @@ function Invoke-HuntingRun {
 $HuntingXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Hunting" Width="1280" Height="760" ShowInTaskbar="False" Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+        Title="Hunting" Width="1280" Height="760" ShowInTaskbar="False" Background="{DynamicResource Canvas}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <Grid>
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-    <Border Background="White" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1" Padding="24,14">
+    <Border Style="{StaticResource PageHead}">
       <StackPanel>
-        <TextBlock FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Text="Hunting"/>
-        <TextBlock Foreground="#4B5563" Margin="0,2,0,0" TextWrapping="Wrap" Text="Built-in queries from the Agent365-Hunting library. Pick one, change it if you like, and run it against Microsoft Defender Advanced Hunting, which keeps about 30 days."/>
+        <TextBlock Style="{StaticResource PageTitle}" Text="Hunting"/>
+        <TextBlock Style="{StaticResource PageLead}" Text="Built-in queries from the Agent365-Hunting library. Pick one, change it if you like, and run it against Microsoft Defender Advanced Hunting, which keeps about 30 days."/>
       </StackPanel>
     </Border>
-    <Grid Grid.Row="1">
-      <Grid.ColumnDefinitions><ColumnDefinition Width="290"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-      <Border Background="White" BorderBrush="#E5E7EB" BorderThickness="0,0,1,0">
+    <Grid Grid.Row="1" Margin="28,0,28,16">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="300"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <Border Style="{StaticResource Surface}" Margin="0,0,12,0" Padding="4">
         <ListBox x:Name="HuList" BorderThickness="0" Background="Transparent" ScrollViewer.HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch">
           <ListBox.GroupStyle>
             <GroupStyle>
               <GroupStyle.HeaderTemplate>
-                <DataTemplate><TextBlock Text="{Binding Name}" FontWeight="SemiBold" Foreground="#6B7280" Margin="10,12,0,4"/></DataTemplate>
+                <DataTemplate><TextBlock Text="{Binding Name}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource Subtle}" Margin="10,12,0,4"/></DataTemplate>
               </GroupStyle.HeaderTemplate>
             </GroupStyle>
           </ListBox.GroupStyle>
           <ListBox.ItemTemplate>
-            <DataTemplate><TextBlock Text="{Binding Name}" Foreground="#1F2937" TextWrapping="Wrap" Margin="8,5"/></DataTemplate>
+            <DataTemplate><TextBlock Text="{Binding Name}" Foreground="{DynamicResource Ink}" TextWrapping="Wrap" Margin="8,5"/></DataTemplate>
           </ListBox.ItemTemplate>
         </ListBox>
       </Border>
       <Grid Grid.Column="1">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="210"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-        <StackPanel Margin="16,12,16,8">
-          <TextBlock x:Name="HuTitle" FontSize="16" FontWeight="SemiBold" Foreground="#1F2937" Text="Pick a query"/>
-          <TextBlock x:Name="HuDesc" Foreground="#4B5563" TextWrapping="Wrap" Margin="0,2,0,0"/>
+        <Border Grid.RowSpan="3" Style="{StaticResource Surface}" Margin="0,0,0,12"/>
+        <StackPanel Margin="16,14,16,10">
+          <TextBlock x:Name="HuTitle" Style="{StaticResource SectionTitle}" Margin="0" Text="Pick a query"/>
+          <TextBlock x:Name="HuDesc" Foreground="{DynamicResource Muted}" TextWrapping="Wrap" Margin="0,2,0,0"/>
         </StackPanel>
-        <TextBox x:Name="HuQuery" Grid.Row="1" Margin="16,0,16,0" Padding="8" FontFamily="Consolas" FontSize="12" AcceptsReturn="True" AcceptsTab="True" TextWrapping="NoWrap"
+        <TextBox x:Name="HuQuery" Grid.Row="1" Margin="16,0,16,0" Padding="8" Background="{DynamicResource SurfaceAlt}" FontFamily="Consolas" FontSize="12" AcceptsReturn="True" AcceptsTab="True" TextWrapping="NoWrap"
                  VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" ToolTip="The query that runs. Edit it before you run it if you like; Reset puts the built-in text back."/>
-        <DockPanel Grid.Row="2" Margin="16,10,16,10">
+        <DockPanel Grid.Row="2" Margin="16,10,16,22">
           <Button x:Name="BtnHuExport" Content="Export" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="10,0,0,0" ToolTip="Save the results as CSV or JSON."/>
           <Button x:Name="BtnHuOpen" Content="Copy and open Defender" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="10,0,0,0" ToolTip="Copy the query and open Advanced hunting in the Microsoft Defender portal, to paste it there."/>
           <Button x:Name="BtnHuReset" Content="Reset" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="10,0,0,0" ToolTip="Put the built-in text of the query back."/>
           <Button x:Name="BtnHuRun" Content="Run" DockPanel.Dock="Right" Style="{DynamicResource BtnAccent}" MinWidth="90" Margin="10,0,0,0"/>
-          <TextBlock x:Name="HuNote" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#4B5563"/>
+          <TextBlock x:Name="HuNote" Style="{StaticResource Note}"/>
         </DockPanel>
-        <Border Grid.Row="3" Background="White" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0">
-          <DataGrid x:Name="HuGrid" AutoGenerateColumns="True" IsReadOnly="True" HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#F0F1F3"
-                    BorderThickness="0" Background="White" RowHeaderWidth="0" CanUserAddRows="False" MaxColumnWidth="380" EnableColumnVirtualization="True"/>
+        <Border Grid.Row="3" Style="{StaticResource Surface}" Margin="0">
+          <DataGrid x:Name="HuGrid" AutoGenerateColumns="True" IsReadOnly="True" HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="{DynamicResource GridLine}"
+                    BorderThickness="0" Background="{DynamicResource Card}" RowHeaderWidth="0" CanUserAddRows="False" MaxColumnWidth="380" EnableColumnVirtualization="True"/>
         </Border>
       </Grid>
     </Grid>
@@ -10783,7 +13167,7 @@ function Invoke-HuntingWindowRun {
 
 function New-HuntingWindow {
     param([System.Windows.Window]$Owner)
-    $d = [Windows.Markup.XamlReader]::Parse($HuntingXaml)
+    $d = (New-XamlWindow $HuntingXaml)
     if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
     $script:huWindow = $d
     $view = [Windows.Data.CollectionViewSource]::GetDefaultView(@($script:HuntingQueries))
@@ -10817,70 +13201,69 @@ function New-HuntingWindow {
 $PurviewAuditXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Purview audit" Width="1280" Height="760" ShowInTaskbar="False" Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+        Title="Purview audit" Width="1280" Height="760" ShowInTaskbar="False" Background="{DynamicResource Canvas}" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <Window.Resources>
-    <Style x:Key="Wrap" TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="Padding" Value="0,6"/></Style>
-    <Style x:Key="Grid" TargetType="DataGrid">
-      <Setter Property="AutoGenerateColumns" Value="False"/><Setter Property="IsReadOnly" Value="True"/><Setter Property="HeadersVisibility" Value="Column"/>
-      <Setter Property="GridLinesVisibility" Value="Horizontal"/><Setter Property="HorizontalGridLinesBrush" Value="#F0F1F3"/><Setter Property="BorderThickness" Value="0"/>
-      <Setter Property="Background" Value="White"/><Setter Property="RowHeaderWidth" Value="0"/><Setter Property="CanUserAddRows" Value="False"/>
-      <Setter Property="SelectionMode" Value="Single"/>
-    </Style>
     <Style x:Key="RiskText" TargetType="TextBlock">
-      <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#6B7280"/><Setter Property="VerticalAlignment" Value="Top"/><Setter Property="Padding" Value="0,6"/>
+      <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="VerticalAlignment" Value="Top"/><Setter Property="Padding" Value="0,6"/>
       <Style.Triggers>
-        <DataTrigger Binding="{Binding Risk}" Value="High"><Setter Property="Foreground" Value="#B91C1C"/></DataTrigger>
-        <DataTrigger Binding="{Binding Risk}" Value="Medium"><Setter Property="Foreground" Value="#B45309"/></DataTrigger>
+        <DataTrigger Binding="{Binding Risk}" Value="High"><Setter Property="Foreground" Value="{DynamicResource DangerText}"/></DataTrigger>
+        <DataTrigger Binding="{Binding Risk}" Value="Medium"><Setter Property="Foreground" Value="{DynamicResource Warning}"/></DataTrigger>
       </Style.Triggers>
     </Style>
   </Window.Resources>
   <Grid>
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="260"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-    <Border Background="White" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1" Padding="24,14">
+    <Border Style="{StaticResource PageHead}">
       <StackPanel>
-        <TextBlock FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Text="AI activity in the Purview audit log"/>
-        <TextBlock x:Name="PaSummary" Foreground="#4B5563" Margin="0,2,0,0" TextWrapping="Wrap"/>
+        <TextBlock Style="{StaticResource PageTitle}" Text="Purview audit"/>
+        <TextBlock Style="{StaticResource PageLead}" Text="AI activity of each agent from the Purview audit log: jailbreak attempts, prompt injection, blocked tool calls and access to labelled files."/>
+        <ContentControl Style="{StaticResource Summary}"><TextBlock x:Name="PaSummary" Style="{StaticResource SummaryText}"/></ContentControl>
       </StackPanel>
     </Border>
-    <Border Grid.Row="1" Padding="16,10" Background="#F9FAFB" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1">
+    <Border Grid.Row="1" Style="{StaticResource Toolbar}">
       <DockPanel>
         <Button x:Name="BtnPaExport" Content="Export" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Save the events of the agents shown as CSV or JSON."/>
         <Button x:Name="BtnPaLoad" Content="Read audit log" DockPanel.Dock="Right" Style="{DynamicResource Btn}" Margin="12,0,0,0" ToolTip="Search the Purview audit log for the period chosen. A search takes a few minutes."/>
-        <TextBox x:Name="PaSearch" DockPanel.Dock="Right" Width="180" Height="30" Margin="12,0,0,0" VerticalContentAlignment="Center" ToolTip="Show only agents whose name or signals contain this text."/>
+        <TextBox x:Name="PaSearch" DockPanel.Dock="Right" Width="210" Margin="12,0,0,0" Tag="Search" ToolTip="Show only agents whose name or signals contain this text."/>
         <CheckBox x:Name="PaRiskyOnly" Content="Risky only" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="Count only events with a risk signal."/>
         <ComboBox x:Name="PaDaysBox" DockPanel.Dock="Right" SelectedIndex="1" Width="120" VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="The period to search. Longer periods take longer.">
           <ComboBoxItem Content="Last day" Tag="1"/><ComboBoxItem Content="Last 7 days" Tag="7"/><ComboBoxItem Content="Last 14 days" Tag="14"/><ComboBoxItem Content="Last 30 days" Tag="30"/>
         </ComboBox>
-        <TextBlock x:Name="PaNote" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#4B5563"/>
+        <TextBlock x:Name="PaNote" Style="{StaticResource Note}"/>
       </DockPanel>
     </Border>
-    <DataGrid x:Name="PaGrid" Grid.Row="2" Style="{StaticResource Grid}">
-      <DataGrid.Columns>
-        <DataGridTextColumn Header="Agent" Binding="{Binding Agent}" Width="1.5*" ElementStyle="{StaticResource Wrap}"/>
-        <DataGridTextColumn Header="Risk" Binding="{Binding Risk}" Width="80" ElementStyle="{StaticResource RiskText}"/>
-        <DataGridTextColumn Header="Interactions" Binding="{Binding Interactions}" Width="95"/>
-        <DataGridTextColumn Header="Users" Binding="{Binding Users}" Width="60"/>
-        <DataGridTextColumn Header="High" Binding="{Binding High}" Width="55"/>
-        <DataGridTextColumn Header="Medium" Binding="{Binding Medium}" Width="74"/>
-        <DataGridTextColumn Header="Last activity" Binding="{Binding LastActivity, StringFormat=yyyy-MM-dd HH:mm}" Width="140"/>
-        <DataGridTextColumn Header="Top signals" Binding="{Binding TopSignals}" Width="2.5*" ElementStyle="{StaticResource Wrap}"/>
-      </DataGrid.Columns>
-    </DataGrid>
-    <Border Grid.Row="3" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0">
-      <DataGrid x:Name="PaEvents" Style="{StaticResource Grid}">
+    <Border Grid.Row="2" Style="{StaticResource Surface}">
+      <DataGrid x:Name="PaGrid" Style="{StaticResource Grid}">
         <DataGrid.Columns>
-          <DataGridTextColumn Header="Time" Binding="{Binding Time, StringFormat=yyyy-MM-dd HH:mm}" Width="140"/>
-          <DataGridTextColumn Header="User" Binding="{Binding User}" Width="1.2*" ElementStyle="{StaticResource Wrap}"/>
-          <DataGridTextColumn Header="App" Binding="{Binding App}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
-          <DataGridTextColumn Header="Event" Binding="{Binding Kind}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
-          <DataGridTextColumn Header="Risk" Binding="{Binding Risk}" Width="70" ElementStyle="{StaticResource RiskText}"/>
-          <DataGridTextColumn Header="What happened" Binding="{Binding Summary}" Width="2.5*" ElementStyle="{StaticResource Wrap}"/>
-          <DataGridTextColumn Header="Signals" Binding="{Binding Signals}" Width="1.5*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Agent" Binding="{Binding Agent}" Width="1.5*" ElementStyle="{StaticResource Wrap}"/>
+          <DataGridTextColumn Header="Risk" Binding="{Binding Risk}" Width="80" ElementStyle="{StaticResource RiskText}"/>
+          <DataGridTextColumn Header="Interactions" Binding="{Binding Interactions}" Width="95"/>
+          <DataGridTextColumn Header="Users" Binding="{Binding Users}" Width="60"/>
+          <DataGridTextColumn Header="High" Binding="{Binding High}" Width="55"/>
+          <DataGridTextColumn Header="Medium" Binding="{Binding Medium}" Width="74"/>
+          <DataGridTextColumn Header="Last activity" Binding="{Binding LastActivity, StringFormat=yyyy-MM-dd HH:mm}" Width="140"/>
+          <DataGridTextColumn Header="Top signals" Binding="{Binding TopSignals}" Width="2.5*" ElementStyle="{StaticResource Wrap}"/>
         </DataGrid.Columns>
       </DataGrid>
     </Border>
-    <Border Grid.Row="4" Background="#F9FAFB" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0" Padding="16,8">
-      <TextBlock TextWrapping="Wrap" Foreground="#6B7280" Text="Events come from the Purview audit log (the source of DSPM's AI activity view); a search takes a few minutes and needs the AuditLogsQuery.Read.All permission and a Purview audit role. Risk comes from the audit signals, not from Insider Risk Management. The events of the selected agent are listed below, newest first."/>
+    <Border Grid.Row="3" Style="{StaticResource Surface}">
+      <DockPanel>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PaneHead}" Text="Events of the highlighted agent"/>
+        <DataGrid x:Name="PaEvents" Style="{StaticResource Grid}">
+          <DataGrid.Columns>
+            <DataGridTextColumn Header="Time" Binding="{Binding Time, StringFormat=yyyy-MM-dd HH:mm}" Width="140"/>
+            <DataGridTextColumn Header="User" Binding="{Binding User}" Width="1.2*" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="App" Binding="{Binding App}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Event" Binding="{Binding Kind}" Width="1*" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Risk" Binding="{Binding Risk}" Width="70" ElementStyle="{StaticResource RiskText}"/>
+            <DataGridTextColumn Header="What happened" Binding="{Binding Summary}" Width="2.5*" ElementStyle="{StaticResource Wrap}"/>
+            <DataGridTextColumn Header="Signals" Binding="{Binding Signals}" Width="1.5*" ElementStyle="{StaticResource Wrap}"/>
+          </DataGrid.Columns>
+        </DataGrid>
+      </DockPanel>
+    </Border>
+    <Border Grid.Row="4" Style="{StaticResource Footer}">
+      <TextBlock Style="{StaticResource Note}" Text="Events come from the Purview audit log (the source of DSPM's AI activity view); a search takes a few minutes and needs the AuditLogsQuery.Read.All permission and a Purview audit role. Risk comes from the audit signals, not from Insider Risk Management. The events of the selected agent are listed below, newest first."/>
     </Border>
   </Grid>
 </Window>
@@ -10943,7 +13326,7 @@ function Update-PurviewAuditEvents {
 
 function New-PurviewAuditWindow {
     param([System.Windows.Window]$Owner, [object[]]$Packages, [string[]]$OnlyIds)
-    $d = [Windows.Markup.XamlReader]::Parse($PurviewAuditXaml)
+    $d = (New-XamlWindow $PurviewAuditXaml)
     if ($Owner) { $d.Owner = $Owner; $d.Resources.MergedDictionaries.Add($Owner.Resources) }
     $script:paWindow = $d
     $script:paState = @{ Packages = @($Packages); OnlyIds = @($OnlyIds | Where-Object { $_ }) }
@@ -11013,10 +13396,14 @@ function Initialize-Shell {
                                        Scoped = $Scoped; FilterOnly = $FilterOnly; Always = $Always; Loaded = $false; Scope = $null } }
     & $page 'home' 'NavHome' $script:w.FindName('PageHome') $null { Update-ShellHome } -Always $true
     & $page 'agents' 'NavAgents' $script:w.FindName('PageAgents') $null $null
+    & $page 'requests' 'NavRequests' $null { Mount-ShellPage 'requests' (New-RequestsWindow) } { Update-RequestsWindow -Window $script:rqWindow -Load }
     & $page 'shadow' 'NavShadow' $null { Mount-ShellPage 'shadow' (New-EndpointAiWindow) } { Update-EndpointAiWindow -Window $script:epWindow -Load }
     & $page 'tools' 'NavTools' $null { Mount-ShellPage 'tools' (New-McpAccessWindow -Packages @(Get-ShellPackages)) } {
         param($Reload)
         $script:mcpState.Packages = @(Get-ShellPackages); $script:mcpState.OnlyIds = @(Get-ShellTicked); Update-McpAccessWindow -Window $script:mcWindow -Load:($Reload -or -not $script:mcWindow.Tag) } -Scoped $true -FilterOnly $true
+    & $page 'plugins' 'NavPlugins' $null { Mount-ShellPage 'plugins' (New-ToolCatalogWindow) } {
+        param($Reload)
+        Update-ToolCatalogWindow -Window $script:tcWindow -Load:($Reload -or -not $script:tcWindow.Tag) } -FilterOnly $true -Always $true
     & $page 'users' 'NavUsers' $null { Mount-ShellPage 'users' (New-AgentUsersWindow -Packages @(Get-ShellPackages)) } {
         param($Reload)
         $script:auState.Packages = @(Get-ShellPackages); $script:auState.OnlyIds = @(Get-ShellTicked); Update-AgentUsersWindow -Window $script:auWindow -Load:($Reload -or -not $script:auWindow.Tag) } -Scoped $true -FilterOnly $true
@@ -11069,11 +13456,11 @@ function Show-ShellPage {
     $p.Loaded = $true; $p.Scope = $scope
 }
 
-# After the catalog is read again, every page that read data reads it again when it next opens, and so do the filters that
+# After the catalog is read again, every page that read data (all but Home) reads it again when it next opens, and so do the filters that
 # use cached hunting results.
 function Reset-ShellPages {
     $script:HuntingCache = @{}
-    if ($script:shell) { foreach ($p in $script:shell.Pages.Values) { if ($p.Load -and -not $p.Always) { $p.Loaded = $false } } }
+    if ($script:shell) { foreach ($p in $script:shell.Pages.Values) { if ($p.Load -and (-not $p.Always -or $p.FilterOnly)) { $p.Loaded = $false } } }
 }
 
 # A Home card opens its page, set up for what the card counts.
@@ -11084,7 +13471,7 @@ function Invoke-ShellCard {
         'agents'           { $script:ui.FltAll.IsChecked = $true; & $script:ctx.Refilter }
         'agents:blocked'   { $script:ui.FltBlocked.IsChecked = $true; & $script:ctx.Refilter }
         'agents:owner'     { $script:ui.OwnerBox.SelectedIndex = 1 }
-        'agents:indicators' { if ($script:ui.IndicatorBox.SelectedIndex -ne 1) { $script:ui.IndicatorBox.SelectedIndex = 1 } }
+        'agents:indicators' { if ($script:ui.IndicatorBox.SelectedIndex -ne 2) { $script:ui.IndicatorBox.SelectedIndex = 2 } }   # Medium or higher, as the card counts
         'tools:unused'     { $script:mcWindow.FindName('McShowBox').SelectedIndex = 1 }
         'users:unlicensed' { $script:auWindow.FindName('AuUnlicensed').IsChecked = $true; Update-AgentUsersWindow -Window $script:auWindow }
     }
@@ -11099,6 +13486,8 @@ function Update-ShellHome {
     & $set 'HomeBlocked' @($rows | Where-Object { $_.IsBlocked }).Count 'Blocked in the catalog; nobody can use them.'
     & $set 'HomeNoOwner' @($pk | Where-Object { $_.type -eq 'shared' -and -not $_.ownerId }).Count 'Shared by a creator, with no owner recorded.'
     & $set 'HomeIdentity' @($pk | Where-Object { $_.agentIdentityId }).Count 'Conditional Access for agents can cover these.'
+    if ($script:rqWindow -and $script:rqWindow.Tag) { & $set 'HomeRequests' @($script:rqWindow.Tag.Rows).Count (Get-RequestSummaryText $script:rqWindow.Tag.Rows) }
+    else { & $set 'HomeRequests' '-' 'Not read yet. Select to open Requests.' }
     $scopeOf = { param($State) if ($State -and @($State.OnlyIds).Count) { " For the $(@($State.OnlyIds).Count) ticked agent(s)." } else { '' } }
     if ($script:aaWindow -and $null -ne $script:aaWindow.Tag) {
         $a = @(Select-AgentAlertRows -Rows $script:aaWindow.Tag -Days 30 -OnlyIds $script:aaState.OnlyIds)
@@ -11108,7 +13497,7 @@ function Update-ShellHome {
         $entries = @($rows | ForEach-Object { $script:ctx.RiskSignals[$_.Id.ToLowerInvariant()] })
         $n = { param($Mode) @($entries | Where-Object { Test-RiskSignalMatch -Entry $_ -Mode $Mode }).Count }
         $entra = if ($script:ctx.EntraNote) { 'Entra detections were not read.' } else { '{0} at risk in Entra.' -f (& $n 'entra') }
-        & $set 'HomeIndicators' (& $n 'notable') ('Besides Published agent. {0} with an active threat. {1}' -f (& $n 'activeThreat'), $entra)
+        & $set 'HomeIndicators' (& $n 'medium') ('{0} High. {1} with a risk indicator, {2} with an active threat. {3}' -f (& $n 'high'), (& $n 'notable'), (& $n 'activeThreat'), $entra)
     } else { & $set 'HomeIndicators' '-' 'Not read yet. Select to list them on All agents.' }
     if ($script:caWindow -and $script:caWindow.Tag) {
         $c = @(Get-CaDistinctRows @($script:caWindow.Tag.Rows))
@@ -11126,9 +13515,10 @@ function Update-ShellHome {
 
 function New-ConsoleWindow {
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
-    $script:w = [Windows.Markup.XamlReader]::Parse($GuiXaml)
+    $script:ThemeChoice = Get-ThemeChoice; Set-ConsoleTheme (Resolve-ConsoleTheme -Preference $script:ThemeChoice)
+    $script:w = (New-XamlWindow $GuiXaml)
     $script:ui = @{}
-    foreach ($n in 'Account', 'BtnNewVersion', 'CountTotal', 'CountBlocked', 'CountShown', 'BtnRefresh', 'Search', 'FltAll', 'FltActive', 'FltBlocked',
+    foreach ($n in 'Account', 'Tenant', 'BtnNewVersion', 'CountTotal', 'CountBlocked', 'CountShown', 'BtnRefresh', 'BtnTheme', 'ThemeIcon', 'Search', 'FltAll', 'FltActive', 'FltBlocked',
                    'AgentsOnlyBox', 'StaleBox', 'NeverSeenBox', 'RiskBox', 'SignalBox', 'BtnReset', 'OwnerBox', 'BlockedBox', 'IdentityBox', 'BtnAssign', 'BtnApplyOwner', 'BtnCompromise', 'DetailColsBox', 'BtnDetails', 'BtnAi', 'BtnRestrict', 'ScopeText', 'AccessBox', 'ToolsBox', 'PermBox', 'MatchAll', 'MatchAny', 'RiskColsBox', 'IndicatorBox',
                     'Grid', 'HeaderCheck', 'EmptyNote', 'EmptyText', 'SelectedText', 'BtnSelectVisible', 'BtnClearSel',
                    'BtnExport', 'BtnUndo', 'BtnUnblock', 'BtnBlock', 'Status') { $script:ui[$n] = $script:w.FindName($n) }
@@ -11221,7 +13611,7 @@ function New-ConsoleWindow {
             elseif ($hits -ne $active) { return $false }
         }
         $q = $script:ui.Search.Text.Trim()
-        if ($q -and -not (($o.Name, $o.Publisher, $o.Platform, $o.Kind, $o.ToolsText, $o.Mcp, $o.Indicators, $o.EntraRisk, $o.Id) -join ' ').ToLowerInvariant().Contains($q.ToLowerInvariant())) { return $false }
+        if ($q -and -not (($o.Name, $o.Publisher, $o.Platform, $o.Kind, $o.ToolsText, $o.Mcp, $o.Tags, $o.RiskLevel, $o.Indicators, $o.EntraRisk, $o.Id) -join ' ').ToLowerInvariant().Contains($q.ToLowerInvariant())) { return $false }
         $true
     }
     $script:ctx.View.Filter = [Predicate[object]]$script:ctx.Filter
@@ -11235,7 +13625,7 @@ function New-ConsoleWindow {
         foreach ($h in @($script:ctx.ColButton.Keys)) {
             $b = $script:ctx.ColButton[$h]; $on = Test-ColumnFilterActive $script:ctx.ColFilters[$h]
             $b.Content = [string][char]$(if ($on) { 0x25BC } else { 0x25BE })
-            $b.Foreground = (New-Object Windows.Media.BrushConverter).ConvertFromString($(if ($on) { '#0F6CBD' } else { '#9CA3AF' }))
+            $b.SetResourceReference([Windows.Controls.Control]::ForegroundProperty, $(if ($on) { 'Accent' } else { 'Subtle' }))
             $b.ToolTip = if ($on) { 'Filtered. Click to change or clear this filter.' } else { 'Filter this column' }
         }
     }
@@ -11361,12 +13751,13 @@ function New-ConsoleWindow {
         foreach ($r in $script:ctx.Rows) {
             $i = $script:ctx.InfoTable[$r.Id.ToLowerInvariant()]
             $tools = @(Get-ItemList $i.Tools).Count; $mcp = @(Get-ItemList $i.McpServers).Count
-            $hit = switch ($mode) { 'mcp' { $mcp -gt 0 } 'tools' { $tools -gt 0 -or $mcp -gt 0 } 'none' { $tools -eq 0 -and $mcp -eq 0 } }
+            $holds = @(Get-PackageHolds $r.Package)
+            $hit = switch ($mode) { 'mcp' { $mcp -gt 0 -or $holds -contains 'MCP servers' } 'skills' { $holds -contains 'Skills' } 'tools' { $tools -gt 0 -or $mcp -gt 0 } 'none' { $tools -eq 0 -and $mcp -eq 0 -and -not $holds.Count } }
             if ($hit) { [void]$set.Add($r.Id) }
         }
         $script:ctx.ToolsSet = $set
         & $script:ctx.Refilter
-        & $script:ctx.Idle ("{0} agent(s) match: {1}." -f $set.Count, $script:ui.ToolsBox.SelectedItem.Content.ToLowerInvariant())
+        & $script:ctx.Idle ("{0} agent(s) match: {1}." -f $set.Count, ($script:ui.ToolsBox.SelectedItem.Content -creplace '^H', 'h'))
     }
 
     # Agents by the Entra permissions their identity holds. Scans every agent that has an identity; results are cached.
@@ -11402,7 +13793,9 @@ function New-ConsoleWindow {
         if (-not $script:ctx.InfoTable) { return }
         foreach ($r in $script:ctx.Rows) {
             $i = $script:ctx.InfoTable[$r.Id.ToLowerInvariant()]
+            $r.Holds = @(Get-PackageHolds $r.Package) -join ', '
             if (-not $i) { $r.ToolCount = '0'; $r.ToolCountSort = 0; continue }
+            $r.Tags = @($i.Tags) -join ', '
             $toolCount = @(Get-ItemList $i.Tools).Count
             $r.ToolCount = [string]$toolCount; $r.ToolCountSort = $toolCount
             $r.ToolsText = Get-NameText $i.Tools; $r.Mcp = Get-NameText $i.McpServers
@@ -11419,9 +13812,12 @@ function New-ConsoleWindow {
             'Suggested owner' = ($null -ne $script:ctx.OwnerSet); 'Ownership note' = ($null -ne $script:ctx.OwnerSet)
             'Blocked for' = ($null -ne $script:ctx.BlockedSet)
             'Tools' = ([bool]$script:ui.DetailColsBox.IsChecked -or $null -ne $script:ctx.ToolsSet); 'MCP servers' = ([bool]$script:ui.DetailColsBox.IsChecked -or $null -ne $script:ctx.ToolsSet)
+            'In its package' = ([bool]$script:ui.DetailColsBox.IsChecked -or $null -ne $script:ctx.ToolsSet); 'Tags' = [bool]$script:ui.DetailColsBox.IsChecked
             'Shared with' = [bool]$script:ui.DetailColsBox.IsChecked; 'Channels' = [bool]$script:ui.DetailColsBox.IsChecked
             'Permissions held' = ($null -ne $script:ctx.PermSet)
             'Available to' = ([bool]$script:ui.DetailColsBox.IsChecked -or $null -ne $script:ctx.AccessSet)
+            'Risk level' = ([bool]$script:ui.RiskColsBox.IsChecked -or $null -ne $script:ctx.IndicatorSet); 'Exposure' = ([bool]$script:ui.RiskColsBox.IsChecked -or $null -ne $script:ctx.IndicatorSet)
+            'Blast radius' = ([bool]$script:ui.RiskColsBox.IsChecked -or $null -ne $script:ctx.IndicatorSet); 'Runtime' = ([bool]$script:ui.RiskColsBox.IsChecked -or $null -ne $script:ctx.IndicatorSet)
             'Risk indicators' = ([bool]$script:ui.RiskColsBox.IsChecked -or $null -ne $script:ctx.IndicatorSet)
             'Entra risk' = ([bool]$script:ui.RiskColsBox.IsChecked -or $null -ne $script:ctx.IndicatorSet)
         }
@@ -11603,16 +13999,16 @@ function New-ConsoleWindow {
     $script:ctx.EnsureRiskSignals = {
         if ($null -ne $script:ctx.RiskSignals) { return $true }
         try {
-            & $script:ctx.Busy 'Reading risk indicators from Microsoft Defender...'
+            & $script:ctx.Busy 'Reading risk levels and indicators from Microsoft Defender...'
             $pk = @($script:ctx.Rows | ForEach-Object { $_.Package })
-            $nodes = @(Get-AgentRiskIndicators)
+            $nodes = @(Get-AgentRiskIndicators); $levels = @(Get-AgentRiskLevels)
             $detections = $null; $users = @{}; $script:ctx.EntraNote = ''
             if (Test-GraphScope 'IdentityRiskEvent.Read.All') {
                 & $script:ctx.Busy 'Reading risk detections from Microsoft Entra ID Protection...'
                 try { $detections = @(Get-AgentRiskDetections); $users = try { Get-AgentUserIdsByIdentity } catch { @{} } }
                 catch { $script:ctx.EntraNote = 'Entra risk detections could not be read: ' + $_.Exception.Message }
             } else { $script:ctx.EntraNote = 'Entra risk detections need the IdentityRiskEvent.Read.All permission: run -SignIn once.' }
-            $script:ctx.RiskSignals = Get-RiskSignalMap -Packages $pk -Nodes $nodes -Detections $detections -UsersByIdentity $users
+            $script:ctx.RiskSignals = Get-RiskSignalMap -Packages $pk -Nodes $nodes -Detections $detections -UsersByIdentity $users -Levels $levels
             & $script:ctx.FillRiskSignals
             $true
         } catch { & $script:ctx.Idle 'Could not read risk indicators.'; [void][Windows.MessageBox]::Show($_.Exception.Message, 'Risk indicators', 'OK', 'Error'); $false }
@@ -11622,13 +14018,14 @@ function New-ConsoleWindow {
         foreach ($r in $script:ctx.Rows) {
             $c = Get-RiskSignalCells $script:ctx.RiskSignals[$r.Id.ToLowerInvariant()]
             $r.Indicators = $c.Indicators; $r.IndicatorsSort = $c.IndicatorsSort; $r.EntraRisk = $c.EntraRisk; $r.EntraRiskSort = $c.EntraRiskSort
+            foreach ($n in 'RiskLevel', 'RiskLevelSort', 'Exposure', 'ExposureSort', 'BlastRadius', 'BlastRadiusSort', 'Runtime', 'RuntimeSort') { $r.$n = $c.$n }
         }
     }
     # Agents by their risk indicators or Entra detections, for the current dropdown value (or clear it for "None").
     $script:ctx.RunIndicators = {
         $mode = [string]$script:ui.IndicatorBox.SelectedItem.Tag
         $script:ctx.IndicatorSet = $null
-        if (-not $mode) { & $script:ctx.Refilter; & $script:ctx.Idle 'Indicators filter cleared.'; return }
+        if (-not $mode) { & $script:ctx.Refilter; & $script:ctx.Idle 'Risk level filter cleared.'; return }
         if (-not (& $script:ctx.EnsureRiskSignals)) { $script:ui.IndicatorBox.SelectedIndex = 0; return }
         $set = New-Object 'System.Collections.Generic.HashSet[string]'
         foreach ($r in $script:ctx.Rows) { if (Test-RiskSignalMatch -Entry $script:ctx.RiskSignals[$r.Id.ToLowerInvariant()] -Mode $mode) { [void]$set.Add($r.Id) } }
@@ -11638,12 +14035,20 @@ function New-ConsoleWindow {
     }
     $script:ctx.Confirm = {
         param([object[]]$Rows, [string]$Verb)
-        [bool](New-ConfirmDialog -Rows $Rows -Verb $Verb -Owner $script:w).ShowDialog()
+        $dialog = New-ConfirmDialog -Rows $Rows -Verb $Verb -Owner $script:w
+        $yes = [bool]$dialog.ShowDialog()
+        $script:Notify = $yes -and [bool]$dialog.FindName('NotifyBox').IsChecked
+        $script:NotifyReason = if ($script:Notify) { [string]$dialog.FindName('NotifyReasonBox').Text } else { '' }
+        $yes
     }
 
     $script:ctx.Apply = {
         param([string]$Verb, [object[]]$Rows)
         if (-not (& $script:ctx.Confirm $Rows $Verb)) { return }
+        if ($script:Notify -and -not (Test-GraphScope 'Mail.Send')) {
+            try { & $script:ctx.Busy 'Granting the right to send email: finish the sign-in window...'; Request-GraphScope 'Mail.Send' }
+            catch { & $script:ctx.Idle 'Nothing was changed.'; [void][Windows.MessageBox]::Show("Nothing was changed, because the owners and sponsors cannot be emailed.`n`n$($_.Exception.Message)", 'Email the owners and sponsors', 'OK', 'Warning'); return }
+        }
         & $script:ctx.NewLogPath 'run'
         $script:DisableIdentity = [bool]$script:ui.IdentityBox.IsChecked
         & $script:ctx.Busy ("{0}ing {1} agent(s)..." -f $Verb, $Rows.Count)
@@ -11657,7 +14062,7 @@ function New-ConsoleWindow {
         $script:ctx.LastRun = $recs
         $done = @($recs | Where-Object { $_.Result -eq 'Done' }).Count; $failed = @($recs | Where-Object { $_.Result -eq 'Failed' }).Count
         & $script:ctx.Refilter
-        & $script:ctx.Idle ("{0}: {1} done, {2} failed. Log: {3}" -f $Verb, $done, $failed, $script:OutFile)
+        & $script:ctx.Idle ("{0}: {1} done, {2} failed.{3} Log: {4}" -f $Verb, $done, $failed, $(if ($script:Notify -and $script:NotifySummary) { " $script:NotifySummary" }), $script:OutFile)
         if ($failed) {
             $why = Get-FailureSummary $recs
             [void][Windows.MessageBox]::Show("$failed agent(s) failed:`n`n$why", 'Some actions failed', 'OK', 'Warning')
@@ -11667,6 +14072,9 @@ function New-ConsoleWindow {
     # ---- wiring ----
 
     $script:ui.BtnRefresh.Add_Click({ & $script:ctx.Load })
+    Update-ThemeButton
+    $script:ui.BtnTheme.Add_Click({ param($s, $e) (New-ThemeMenu -Button $s).IsOpen = $true })
+    $script:w.Add_Activated({ Sync-SystemTheme })
     if ($script:UpdateAvailable) { $script:ui.BtnNewVersion.Visibility = 'Visible' }
     $script:ui.BtnNewVersion.Add_Click({ Start-Process $script:LatestPage })
     Register-TypingPause $script:ui.Search { if (-not $script:ctx.Resetting) { & $script:ctx.Refilter } }
@@ -11795,19 +14203,25 @@ function New-ConsoleWindow {
         }
     }
 
+    # Dismiss the risk of the ticked agents or, with $Safe, confirm them as safe.
     $script:ctx.ClearCompromised = {
+        param([bool]$Safe)
         $rows = @($script:ctx.Rows | Where-Object { $_.Checked -and $_.Package.agentIdentityId })
         if ($rows.Count -eq 0) { return }
         $states = & $script:ctx.ReadRisk $rows
         if ($null -eq $states) { return }
-        $pending = @($rows | Where-Object { $s = $states[[string]$_.Package.agentIdentityId]; -not $s -or $s.State -in 'atRisk', 'confirmedCompromised' })
+        $pending = @($rows | Where-Object { $s = $states[[string]$_.Package.agentIdentityId]; -not $s -or (Test-ActiveRisk -State $s.State -Level $s.Level) })
         if ($pending.Count -eq 0) { & $script:ctx.Idle 'None of the selected agents has an active Entra risk to clear.'; return }
-        $text = "Clear the Entra risk of $($pending.Count) agent$(if ($pending.Count -ne 1) { 's' })?`n`n$(& $script:ctx.RiskList $pending $states)`n`nThis dismisses the risk, whether it was confirmed by an administrator or raised by Entra, so a Conditional Access policy that blocks high agent risk stops blocking them. Entra then shows them as dismissed, and the earlier detection stays in its history. Entra applies it within a few minutes."
+        $many = if ($pending.Count -ne 1) { 's' } else { '' }
+        $what = if ($Safe) { "Confirm $($pending.Count) agent$many as safe?" } else { "Clear the Entra risk of $($pending.Count) agent$($many)?" }
+        $effect = if ($Safe) { 'This tells Entra that the risk was a false alarm and removes it, so a Conditional Access policy that blocks high agent risk stops blocking them. Continue only if you have checked them. It cannot be undone here.' }
+                  else { 'This dismisses the risk, whether it was confirmed by an administrator or raised by Entra, so a Conditional Access policy that blocks high agent risk stops blocking them. Entra then shows them as dismissed, and the earlier detection stays in its history.' }
+        $text = "$what`n`n$(& $script:ctx.RiskList $pending $states)`n`n$effect Entra applies it within a few minutes."
         if ([Windows.MessageBox]::Show($text, 'Confirm the action', 'YesNo', 'Question', 'No') -ne 'Yes') { & $script:ctx.Idle 'Cancelled.'; return }
         if (-not (& $script:ctx.GrantRiskWrite)) { return }
-        & $script:ctx.NewLogPath 'clear-risk'
-        & $script:ctx.Busy ("Clearing the Entra risk of {0} agent(s)..." -f $pending.Count)
-        $recs = @(Invoke-AgentRiskAction -Packages @($pending | ForEach-Object { $_.Package }) -Action dismiss -WaitSeconds 0 -PassThru)
+        & $script:ctx.NewLogPath $(if ($Safe) { 'confirm-safe' } else { 'clear-risk' })
+        & $script:ctx.Busy ("{0} {1} agent(s)..." -f $(if ($Safe) { 'Confirming as safe' } else { 'Clearing the Entra risk of' }), $pending.Count)
+        $recs = @(Invoke-AgentRiskAction -Packages @($pending | ForEach-Object { $_.Package }) -Action $(if ($Safe) { 'confirmSafe' } else { 'dismiss' }) -WaitSeconds 0 -PassThru)
         foreach ($rec in @($recs | Where-Object { $_.Result -in 'Done', 'Skipped' })) {
             $row = $script:ctx.RowById[[string]$rec.Id]
             if ($row) { $row.Checked = $false }
@@ -11816,7 +14230,7 @@ function New-ConsoleWindow {
         $script:ctx.LastRun = @()
         $failed = @($recs | Where-Object { $_.Result -eq 'Failed' })
         & $script:ctx.Refilter
-        & $script:ctx.Idle ("Clear flag: {0} accepted by Entra, {1} had no active risk, {2} failed. Entra shows it within a few minutes. Log: {3}" -f @($recs | Where-Object { $_.Result -eq 'Done' }).Count, @($recs | Where-Object { $_.Result -eq 'Skipped' }).Count, $failed.Count, $script:OutFile)
+        & $script:ctx.Idle ("{4}: {0} accepted by Entra, {1} had no active risk, {2} failed. Entra shows it within a few minutes. Log: {3}" -f @($recs | Where-Object { $_.Result -eq 'Done' }).Count, @($recs | Where-Object { $_.Result -eq 'Skipped' }).Count, $failed.Count, $script:OutFile, $(if ($Safe) { 'Confirm as safe' } else { 'Clear flag' }))
         if ($failed.Count) {
             $why = Get-FailureSummary $failed
             [void][Windows.MessageBox]::Show("$($failed.Count) agent(s) failed:`n`n$why", 'Some changes failed', 'OK', 'Warning')
@@ -11858,8 +14272,9 @@ function New-ConsoleWindow {
     })
     $script:ui.BtnCompromise.ContextMenu.Items[0].Add_Click({ & $script:ctx.ConfirmCompromised })
     $script:ui.BtnCompromise.ContextMenu.Items[1].Add_Click({ & $script:ctx.ClearCompromised })
-    $script:ui.BtnCompromise.ContextMenu.Items[2].Add_Click({ & $script:ctx.CheckConditionalAccess })
-    $script:ui.BtnCompromise.ContextMenu.Items[3].Add_Click({ & $script:ctx.RevokeSessions })
+    $script:ui.BtnCompromise.ContextMenu.Items[2].Add_Click({ & $script:ctx.ClearCompromised $true })
+    $script:ui.BtnCompromise.ContextMenu.Items[3].Add_Click({ & $script:ctx.CheckConditionalAccess })
+    $script:ui.BtnCompromise.ContextMenu.Items[4].Add_Click({ & $script:ctx.RevokeSessions })
     $script:ui.BtnAssign.Add_Click({
         $checked = @($script:ctx.Rows | Where-Object { $_.Checked })
         $rows = @($checked | Where-Object { Test-Reassignable $_.Package })
@@ -11968,14 +14383,14 @@ function New-ConsoleWindow {
         $dlg.Filter = 'CSV (*.csv)|*.csv|JSON (*.json)|*.json'; $dlg.FileName = 'agents.csv'
         if (-not $dlg.ShowDialog()) { return }
         $out = @($script:ctx.View | Select-Object Name, Status, Kind, Platform, Publisher, Owner, Availability, ToolCount, Mcp, SharedCount, Channels, Modified, LastActivity, Idle, Risk, Alerts, Detections, Why,
-                                                  @{ n = 'RiskIndicators'; e = { $_.Indicators } }, EntraRisk, Id)
+                                                  RiskLevel, Exposure, BlastRadius, Runtime, @{ n = 'RiskIndicators'; e = { $_.Indicators } }, EntraRisk, Id)
         Export-Rows -Rows $out -Path $dlg.FileName
         & $script:ctx.Idle "Exported $($out.Count) rows to $($dlg.FileName)"
     })
 
     Initialize-Shell
 
-    $script:ctx.Account = { $c = Get-MgContext; $script:ui.Account.Text = if ($c) { "$($c.Account)   |   tenant $($c.TenantId)" } else { '' } }
+    $script:ctx.Account = { $c = Get-MgContext; $script:ui.Account.Text = if ($c) { [string]$c.Account } else { '' }; $script:ui.Tenant.Text = if ($c) { "Tenant $($c.TenantId)" } else { '' } }
     & $script:ctx.Account
     $script:ctx
 }
@@ -12004,6 +14419,94 @@ if ($script:LoadOnly) { return }
 switch ($PSCmdlet.ParameterSetName) {
     'Gui' { Show-Console }
     'List' {
+        if ($CatalogTools) {
+            $say = { param($m) Write-Host "  $m" -ForegroundColor DarkGray }
+            $all = @(Get-CatalogTools -OnStatus $say)
+            if ($OnDevices) { $all += @(Get-LocalTools -Days $EndpointDays -Catalog $all -OnStatus $say) }
+            $rows = @(Select-ToolRows -Rows $all -Kind $ToolKind)
+            Write-Host ("`n" + (Get-ToolSummaryText $all).Replace('can be blocked here', 'can be blocked with -Block')) -ForegroundColor Cyan
+            $catalog = @($rows | Where-Object { -not $_.Local }); $local = @($rows | Where-Object { $_.Local -and $_.Kind -ne 'MCP server' }); $servers = @($rows | Where-Object { $_.Local -and $_.Kind -eq 'MCP server' })
+            if ($catalog.Count) {
+                # A narrow terminal cuts columns from the right, so what decides a block comes first
+                $catalog | Select-Object @{ n = 'name'; e = { $_.Name } }, @{ n = 'kind'; e = { $_.Kind } }, @{ n = 'status'; e = { $_.Status } }, @{ n = 'block with'; e = { if ($_.CanBlock) { $_.BlockFrom.Replace('on Tools', 'with -BlockMcp') } else { '-Block' } } },
+                    @{ n = 'agent'; e = { $_.HoldsAgent } }, @{ n = 'available to'; e = { $_.AvailableTo } }, @{ n = 'publisher'; e = { $_.Publisher } }, @{ n = 'id'; e = { $_.Id } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
+            }
+            if ($local.Count) {
+                Write-Host 'Skills and plugins on devices:' -ForegroundColor Cyan
+                $local | Select-Object @{ n = 'device'; e = { $_.Device } }, @{ n = 'name'; e = { $_.Name } }, @{ n = 'kind'; e = { $_.Kind } }, @{ n = 'found in'; e = { $_.Folder } }, @{ n = 'part of plugin'; e = { $_.Plugin } },
+                    @{ n = 'last seen'; e = { Format-When $_.LastSeen } }, @{ n = 'written by'; e = { $_.WrittenBy } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
+            }
+            if ($servers.Count) {
+                Write-Host 'MCP servers on devices:' -ForegroundColor Cyan
+                $servers | Select-Object @{ n = 'device'; e = { $_.Device } }, @{ n = 'agent'; e = { $_.From } }, @{ n = 'name'; e = { $_.Name } }, @{ n = 'in the registry'; e = { $_.Registry } }, @{ n = 'status'; e = { $_.Status } },
+                    @{ n = 'last seen'; e = { Format-When $_.LastSeen } }, @{ n = 'address or command'; e = { if ($_.Address) { $_.Address } else { $_.Command } } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
+            }
+            if ($OnDevices) {
+                if (-not ($local.Count + $servers.Count)) { Write-Host 'Nothing of a local agent was found on the onboarded devices.' -ForegroundColor DarkGray }
+                Write-Host 'Defender records the script files of a skill, not its SKILL.md, so a skill made of text only is not listed, and a listed one was found on the device, not necessarily used.' -ForegroundColor DarkGray
+            }
+            Write-Host 'A block covers the whole package. Block a plugin, skill or MCP server that holds no Copilot agent under Agents > Tools in the Microsoft 365 admin center.' -ForegroundColor DarkGray
+            Export-ActionLog -Records @(ConvertTo-ToolExportRows $rows)
+            break
+        }
+        if ($PolicyTemplates) {
+            $templateList = @(Get-PolicyTemplates)
+            if (-not $Template) {
+                Write-Host ("`n{0} policy template(s). -Template <name> shows the policies in one." -f $templateList.Count) -ForegroundColor Cyan
+                $templateList | Select-Object @{ n = 'template'; e = { $_.Name } }, @{ n = 'description'; e = { $_.Description } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
+                Export-ActionLog -Records $templateList
+                break
+            }
+            $chosen = Resolve-PolicyTemplate -Name $Template -Templates $templateList
+            $inside = @(Get-PolicyTemplatePolicies -TemplateId $chosen.Id)
+            Write-Host ("`n{0}: {1} polic{2}" -f $chosen.Name, $inside.Count, $(if ($inside.Count -eq 1) { 'y' } else { 'ies' })) -ForegroundColor Cyan
+            $inside | Select-Object @{ n = 'policy'; e = { $_.Policy } }, @{ n = 'required'; e = { $_.Required } }, @{ n = 'settings chosen'; e = { $_.Settings } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
+            Write-Host 'No API says which template an agent has: Microsoft shows that only on the agent''s page in the admin center.' -ForegroundColor DarkGray
+            Export-ActionLog -Records $inside
+            break
+        }
+        if ($ApproveRequest -and $RejectRequest) { throw 'Use -ApproveRequest or -RejectRequest, not both.' }
+        if (-not $ApproveRequest -and -not $RejectRequest -and ($AllowUsers -or $AllowGroups -or $Template -or $Comment -or $PSBoundParameters.ContainsKey('AvailableTo'))) {
+            throw '-AvailableTo, -AllowUsers, -AllowGroups, -Template and -Comment go with -ApproveRequest or -RejectRequest (or -Restrict, for who can use an agent).'
+        }
+        if ($PendingRequests -or $ApproveRequest -or $RejectRequest) {
+            Write-Host 'Reading the pending requests...' -ForegroundColor DarkGray
+            $waiting = @(Get-AgentRequests)
+            $show = { param($Rows) $Rows | Select-Object @{ n = 'agent'; e = { $_.Name } }, @{ n = 'id'; e = { $_.Id } }, @{ n = 'request'; e = { $_.Request } }, @{ n = 'requested by'; e = { $_.RequestedBy } }, @{ n = 'last changed'; e = { if ($_.Changed) { $_.Changed.ToString('yyyy-MM-dd') } } }, @{ n = 'platform'; e = { $_.Platform } }, @{ n = 'version'; e = { $_.Version } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host }
+            if (-not $ApproveRequest -and -not $RejectRequest) {
+                Write-Host ("`n{0} request(s) waiting for an administrator." -f $waiting.Count) -ForegroundColor Cyan
+                if ($waiting.Count) {
+                    & $show $waiting
+                    Write-Host 'Answer them with -ApproveRequest <agent> -Template <policy template> -AvailableTo <None|Some|All>, or -RejectRequest <agent>. -PolicyTemplates lists the templates.' -ForegroundColor DarkGray
+                }
+                Export-ActionLog -Records @(ConvertTo-RequestExportRows $waiting)
+                break
+            }
+            $picked = @(Resolve-AgentRequests -Names (ConvertTo-NameList $(if ($ApproveRequest) { $ApproveRequest } else { $RejectRequest })) -Requests $waiting)
+            if ($RejectRequest) {
+                & $show $picked
+                if (-not (Confirm-Batch -Count $picked.Count -Action 'reject the requests for')) { Write-Host 'Cancelled.'; break }
+                Invoke-RequestDecision -Requests $picked -Decision reject -Note $Comment
+                break
+            }
+            $chosen = $null; $people = @()
+            if (@($picked | Where-Object { $_.Kind -ne 'access' }).Count) {
+                $templateList = @(Get-PolicyTemplates)
+                if (-not $Template) { throw ('Approving a request to publish, update or activate an agent applies a policy template. Add -Template with one of: {0}.' -f (@($templateList | ForEach-Object { $_.Name }) -join '; ')) }
+                $chosen = Resolve-PolicyTemplate -Name $Template -Templates $templateList
+                if (-not $PSBoundParameters.ContainsKey('AvailableTo')) { throw 'Say who can use the approved agents with -AvailableTo None, Some (with -AllowUsers or -AllowGroups) or All.' }
+                if ($AvailableTo -eq 'Some') {
+                    $people = @(Resolve-AccessEntities -Users $AllowUsers -Groups $AllowGroups)
+                    if (-not $people.Count) { throw '-AvailableTo Some needs -AllowUsers or -AllowGroups.' }
+                } elseif ($AllowUsers -or $AllowGroups) { throw '-AllowUsers and -AllowGroups only apply with -AvailableTo Some.' }
+            }
+            & $show $picked
+            if ($chosen) { Write-Host ("Policy template: {0}. Available to: {1}." -f $chosen.Name, $(switch ($AvailableTo) { 'All' { 'everyone' } 'Some' { @($people | ForEach-Object { $_.Label }) -join '; ' } default { 'nobody yet' } })) -ForegroundColor Cyan }
+            Write-Host 'An approval cannot be undone here. To stop an approved agent, block it or restrict who can use it.' -ForegroundColor Yellow
+            if (-not (Confirm-Batch -Count $picked.Count -Action 'approve the requests for')) { Write-Host 'Cancelled.'; break }
+            Invoke-RequestDecision -Requests $picked -Decision approve -PolicyTemplate $chosen -Audience $AvailableTo -Principals $people -Note $Comment
+            break
+        }
         if ($RiskIndicators) {
             $pk = @(Get-Packages)
             Write-Host 'Reading risk indicators from Microsoft Defender...' -ForegroundColor DarkGray
@@ -12017,36 +14520,51 @@ switch ($PSCmdlet.ParameterSetName) {
                     $rows = @(Add-RiskDetectionRows -Rows $rows -Packages $pk -Detections $detections -UsersByIdentity $users)
                 } catch { Write-Warning ('Entra risk detections could not be read: {0}' -f $_.Exception.Message) }
             }
+            $levels = @()
+            try { $levels = @(Get-AgentRiskLevels); $rows = @(Add-RiskLevelRows -Rows $rows -Packages $pk -Levels $levels) }
+            catch { Write-Warning ('Risk levels could not be read: {0}' -f $_.Exception.Message) }
             if (-not $rows.Count) { Write-Host 'Defender has assessed no agent, and Entra has no risk detection for one. Defender assesses risk indicators with Microsoft 365 E7, or Agent 365, and security for AI agents enabled.' -ForegroundColor Yellow; break }
+            if ($levels.Count) {
+                Write-Host ("`nRisk level from Microsoft Defender, {0} agent(s):" -f $levels.Count) -ForegroundColor Cyan
+                Get-RiskLevelSummary $levels | Select-Object @{ n = 'level'; e = { $_.Level } }, @{ n = 'overall'; e = { $_.Overall } }, @{ n = 'exposure'; e = { $_.Exposure } }, @{ n = 'blast radius'; e = { $_.BlastRadius } }, @{ n = 'runtime'; e = { $_.Runtime } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
+            } else { Write-Host "`nDefender returned no risk level. It rates agents with Microsoft 365 E7, or Agent 365, and security for AI agents enabled." -ForegroundColor DarkGray }
             $assessed = @($rows | Where-Object { $_.Assessed })
             Write-Host ("`nRisk indicators from Microsoft Defender, {0} agent(s) assessed:" -f $assessed.Count) -ForegroundColor Cyan
-            Get-RiskIndicatorSummary $assessed | Format-Table -AutoSize | Out-Host
+            Get-RiskIndicatorSummary $assessed | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
             if ($null -ne $detections) {
                 Write-Host ("Risk detections from Microsoft Entra ID Protection, last 90 days: {0}" -f $detections.Count) -ForegroundColor Cyan
-                if ($detections.Count) { Get-RiskDetectionSummary $detections | Select-Object Detection, Count, @{ n = 'still at risk'; e = { $_.AtRisk } }, Identities | Format-Table -AutoSize | Out-Host }
+                if ($detections.Count) { Get-RiskDetectionSummary $detections | Select-Object Detection, Count, @{ n = 'still at risk'; e = { $_.AtRisk } }, Identities | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host }
             } else { Write-Host "`nEntra ID Protection's risk detections need the IdentityRiskEvent.Read.All permission and a role such as Security Reader. Run -SignIn once to add it." -ForegroundColor DarkGray }
             $notable = Select-NotableRiskRows $rows
             foreach ($r in $notable) {
                 Write-Host ('{0}{1}' -f $r.Agent, $(if ($r.Platform) { "  ($($r.Platform))" } else { '' })) -ForegroundColor White
-                if ($r.Indicators.Count) { Write-Host ('  Defender: {0}' -f ($r.Indicators -join '; ')) }
-                if (@($r.Detections | Where-Object { $_ }).Count) { Write-Host ('  Entra:    {0}' -f (Format-RiskDetections $r.Detections)) }
+                if ($r.Risk) { Write-Host ('  Risk level: {0}' -f (Format-AgentRiskLevel $r.Risk)) -ForegroundColor $(switch ($r.Risk.Level) { 'High' { 'Red' } 'Medium' { 'Yellow' } default { 'Gray' } }) }
+                if ($r.Indicators.Count) { Write-Host ('  Indicators: {0}' -f ($r.Indicators -join '; ')) }
+                if ($r.Risk.RuntimeAlerts.Count) { Write-Host ('  Alerts:     {0}' -f ($r.Risk.RuntimeAlerts -join '; ')) }
+                if ($r.Risk.Recommendations.Count) { Write-Host ('  To do:      {0}' -f ($r.Risk.Recommendations -join '; ')) }
+                if (@($r.Detections | Where-Object { $_ }).Count) { Write-Host ('  Entra:      {0}' -f (Format-RiskDetections $r.Detections)) }
             }
-            if ($rows.Count -gt $notable.Count) { Write-Host ('{0} more agent(s) carry no indicator, or only "Published agent", and no Entra detection. -OutFile lists every agent.' -f ($rows.Count - $notable.Count)) -ForegroundColor DarkGray }
-            Write-Host 'Defender combines its indicators into a risk level using severities that are not in the data, so the level is not shown. Microsoft describes them at https://learn.microsoft.com/defender-xdr/security-for-ai/ai-agent-risk-assessment' -ForegroundColor DarkGray
-            Export-ActionLog -Records @($rows | Select-Object Agent, @{ n = 'CatalogIds'; e = { $_.Ids -join '; ' } }, Platform, @{ n = 'Indicators'; e = { $_.Indicators -join '; ' } }, Notable, ActiveThreat,
+            if ($rows.Count -gt $notable.Count) { Write-Host ('{0} more agent(s) are rated Low or not rated, carry no indicator besides "Published agent", and have no Entra detection. -OutFile lists every agent.' -f ($rows.Count - $notable.Count)) -ForegroundColor DarkGray }
+            Write-Host 'Microsoft describes the levels and indicators at https://learn.microsoft.com/defender-xdr/security-for-ai/ai-agent-risk-assessment' -ForegroundColor DarkGray
+            Export-ActionLog -Records @($rows | Select-Object Agent, @{ n = 'CatalogIds'; e = { $_.Ids -join '; ' } }, Platform,
+                                                              @{ n = 'RiskLevel'; e = { [string]$_.Risk.Level } }, @{ n = 'Exposure'; e = { [string]$_.Risk.Exposure } }, @{ n = 'BlastRadius'; e = { [string]$_.Risk.BlastRadius } }, @{ n = 'Runtime'; e = { [string]$_.Risk.Runtime } },
+                                                              @{ n = 'Recommendations'; e = { @($_.Risk.Recommendations) -join '; ' } }, @{ n = 'RuntimeAlerts'; e = { @($_.Risk.RuntimeAlerts) -join '; ' } },
+                                                              @{ n = 'Indicators'; e = { $_.Indicators -join '; ' } }, Notable, ActiveThreat,
                                                               @{ n = 'EntraDetections'; e = { Format-RiskDetections $_.Detections } }, @{ n = 'EntraAtRisk'; e = { [bool]$_.AtRisk } })
             break
         }
         Get-Packages -AgentsOnly:$AgentsOnly |
             Select-Object displayName, id, isBlocked,
                           @{ n = 'hosts'; e = { ($_.supportedHosts) -join ',' } }, type |
-            Sort-Object isBlocked, displayName |
+            Sort-Object isBlocked, displayName | ConvertTo-ConsoleSafe |
             Format-Table -AutoSize
     }
     'Detail' {
         $pkg = @(Resolve-Packages $Detail)[0]
         Write-Host ("Reading {0}..." -f $pkg.displayName) -ForegroundColor DarkGray
         $det = Get-AgentDetail -Package $pkg
+        Write-Host 'Reading the tools it called...' -ForegroundColor DarkGray
+        try { Add-DetailToolCalls $det } catch { Write-Warning ('The tools it called could not be read: {0}' -f $_.Exception.Message) }
         Show-AgentDetail -Detail $det
         if ($OutFile) { $det | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $OutFile -Encoding utf8; Write-Host "Saved: $OutFile" -ForegroundColor Cyan }
     }
@@ -12075,9 +14593,9 @@ switch ($PSCmdlet.ParameterSetName) {
                      @{ n = 'as itself'; e = { $_.AsItselfCell } }, @{ n = 'own user account'; e = { $_.OwnAccountCell } }, @{ n = 'for a user'; e = { $_.ForUserCell } }, @{ n = 'signed in (30 days)'; e = { $_.FlowsUsed } })
         if ($AllAgents) {
             Write-Host "`nBy coverage:" -ForegroundColor Cyan
-            Get-AgentCaGroups $rows | Select-Object @{ n = 'verdict'; e = { $_.Verdict } }, @{ n = 'agents'; e = { $_.Agents } }, @{ n = 'blocked now'; e = { $_.BlockedNow } }, @{ n = 'covered by'; e = { $_.CoveredBy } } | Format-Table -AutoSize -Wrap | Out-Host
+            Get-AgentCaGroups $rows | Select-Object @{ n = 'verdict'; e = { $_.Verdict } }, @{ n = 'agents'; e = { $_.Agents } }, @{ n = 'blocked now'; e = { $_.BlockedNow } }, @{ n = 'covered by'; e = { $_.CoveredBy } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
         }
-        $ordered | Select-Object $columns | Format-Table -AutoSize -Wrap | Out-Host
+        $ordered | Select-Object $columns | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
         if (-not $AllAgents) { foreach ($r in $ordered) { Write-Host $r.Agent -ForegroundColor Cyan; foreach ($f in @($r.Flows)) { Write-Host ("  {0}: {1}" -f $f.Flow, $f.Text) } } }
         Write-Host "`nAcross the tenant:" -ForegroundColor Cyan
         foreach ($f in @($report.Findings)) { Write-Host ("  {0}: {1}" -f $f.Level, $f.Finding) -ForegroundColor $(switch ($f.Level) { 'Problem' { 'Red' } 'Warning' { 'Yellow' } default { 'DarkGray' } }) }
@@ -12099,10 +14617,10 @@ switch ($PSCmdlet.ParameterSetName) {
         if ($s.OtherAccounts) { Write-Host ("{0} account(s) are not directory users (agent identities or deleted accounts) and need no license." -f $s.OtherAccounts) -ForegroundColor DarkGray }
         if ($rows.Count) {
             Write-Host "`nBy agent:" -ForegroundColor Cyan
-            Get-AgentUserByAgent $rows | Select-Object @{ n = 'agent'; e = { $_.Agent } }, @{ n = 'users'; e = { $_.Users } }, @{ n = 'interactions'; e = { $_.Interactions } }, @{ n = 'users without license'; e = { $_.Unlicensed } } | Format-Table -AutoSize -Wrap | Out-Host
+            Get-AgentUserByAgent $rows | Select-Object @{ n = 'agent'; e = { $_.Agent } }, @{ n = 'users'; e = { $_.Users } }, @{ n = 'interactions'; e = { $_.Interactions } }, @{ n = 'users without license'; e = { $_.Unlicensed } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
             Write-Host 'By user:' -ForegroundColor Cyan
             $rows | Select-Object @{ n = 'agent'; e = { $_.Agent } }, @{ n = 'user'; e = { $_.User } }, @{ n = 'interactions'; e = { $_.Interactions } },
-                @{ n = 'Agent 365 or E7'; e = { $_.License } }, @{ n = 'last'; e = { if ($_.Last) { $_.Last.ToString('yyyy-MM-dd') } } } | Format-Table -AutoSize -Wrap | Out-Host
+                @{ n = 'Agent 365 or E7'; e = { $_.License } }, @{ n = 'last'; e = { if ($_.Last) { $_.Last.ToString('yyyy-MM-dd') } } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
         } else { Write-Host 'Every user who interacted with an agent in this period has an Agent 365 or E7 license.' -ForegroundColor Green }
         if ($s.Unlicensed) { Write-Warning ("Without an Agent 365 or E7 license: {0}" -f ($s.UnlicensedNames -join '; ')) }
         Write-Host 'Interactions are the ones the audit trail ties to a user and to a catalog agent; Defender keeps about 30 days. A license counts unless its Agent 365 plan is turned off.' -ForegroundColor DarkGray
@@ -12132,7 +14650,7 @@ switch ($PSCmdlet.ParameterSetName) {
         if ($tied.Count) {
             Write-Host "`nBy agent:" -ForegroundColor Cyan
             Get-PolicyHitsByAgent $tied | Select-Object @{ n = 'agent'; e = { $_.Agent } }, @{ n = 'DLP matches'; e = { $_.DlpMatches } }, @{ n = 'DLP alerts'; e = { $_.DlpAlerts } }, @{ n = 'Insider Risk alerts'; e = { $_.InsiderRisk } },
-                @{ n = 'policies'; e = { $_.Policies } }, @{ n = 'last'; e = { Format-When $_.Last } } | Format-Table -AutoSize -Wrap | Out-Host
+                @{ n = 'policies'; e = { $_.Policies } }, @{ n = 'last'; e = { Format-When $_.Last } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
             Write-Host "`nWhat fired:" -ForegroundColor Cyan
             foreach ($g in @($tied | Group-Object AgentId)) {
                 Write-Host @($g.Group)[0].Agent -ForegroundColor White
@@ -12176,14 +14694,14 @@ switch ($PSCmdlet.ParameterSetName) {
         if ($s.Others) { Write-Host ("{0} blueprint(s) or application(s) that are not catalog agents also hold MCP permissions; they are listed with their kind." -f $s.Others) -ForegroundColor Yellow }
         Write-Host "`nBy server:" -ForegroundColor Cyan
         Get-McpAccessByServer -Rows $all -Days $McpDays | Select-Object @{ n = 'server'; e = { $_.Server } }, @{ n = 'agents with permission'; e = { $_.WithPermission } }, @{ n = 'set up'; e = { $_.SetUp } },
-            @{ n = 'agents that called it'; e = { $_.Called } }, @{ n = 'calls'; e = { $_.Calls } }, @{ n = 'blocked'; e = { $_.Blocked } } | Format-Table -AutoSize | Out-Host
+            @{ n = 'agents that called it'; e = { $_.Called } }, @{ n = 'calls'; e = { $_.Calls } }, @{ n = 'blocked'; e = { $_.Blocked } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
         if ($rows.Count) {
             Write-Host $(if ($Unused) { 'Permissions with no call in this period:' } else { 'By agent:' }) -ForegroundColor Cyan
             $rows | Select-Object @{ n = 'agent'; e = { $_.Agent } }, @{ n = 'server'; e = { $_.Server } }, @{ n = 'permission'; e = { $_.Permission } }, @{ n = 'set up'; e = { if ($_.Declared) { 'Yes' } else { '' } } },
-                @{ n = 'calls'; e = { $_.Calls } }, @{ n = 'last call'; e = { if ($_.LastCall) { ([datetime]$_.LastCall).ToString('yyyy-MM-dd') } } }, @{ n = 'block'; e = { $_.Block } }, @{ n = 'note'; e = { $_.Note } } | Format-Table -AutoSize -Wrap | Out-Host
+                @{ n = 'calls'; e = { $_.Calls } }, @{ n = 'last call'; e = { if ($_.LastCall) { ([datetime]$_.LastCall).ToString('yyyy-MM-dd') } } }, @{ n = 'block'; e = { $_.Block } }, @{ n = 'note'; e = { $_.Note } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
         } elseif ($Unused) { Write-Host 'Every MCP permission was used in this period.' -ForegroundColor Green }
         if ($s.Connectors) { Write-Host ("{0} agent(s) reach MCP servers through Power Platform connectors (Copilot Studio). Conditional Access for agents does not cover those; use a Power Platform data policy." -f $s.Connectors) -ForegroundColor DarkGray }
-        Write-Host 'The Agent 365 Tools registry and its Block for every agent have no public API, so registry status is not shown. -BlockMcp <server> -ForAgent <agent> blocks one server for chosen agents with Conditional Access; add -Via Permission to remove the permission itself.' -ForegroundColor DarkGray
+        Write-Host 'The Block for every agent in the Agent 365 Tools registry has no public API; -CatalogTools shows which packages it blocks. -BlockMcp <server> -ForAgent <agent> blocks one server for chosen agents with Conditional Access; add -Via Permission to remove the permission itself.' -ForegroundColor DarkGray
         Export-ActionLog -Records @($rows | ForEach-Object {
             [pscustomobject]@{ Agent = $_.Agent; AgentId = $_.AgentId; Kind = $_.Kind; Platform = $_.Platform; Server = $_.Server; EntraApplication = $_.ResourceAppId; Permission = $_.Permission
                                PermissionDetail = ($_.PermParts -join ' | '); SetUp = $_.Declared; SetUpAs = $_.DeclaredAs; Calls = $_.Calls; Last7Days = $_.Calls7; Last14Days = $_.Calls14; Last30Days = $_.Calls30
@@ -12217,7 +14735,7 @@ switch ($PSCmdlet.ParameterSetName) {
         $rows = @(Resolve-McpBlockRows -Report $report -Packages $targets -Servers $servers)
         if ($rows.Count -eq 0) { Write-Host 'Nothing matches those agents and servers.' -ForegroundColor Yellow; break }
         $rows | Select-Object @{ n = 'agent'; e = { $_.Agent } }, @{ n = 'server'; e = { $_.Server } }, @{ n = 'permission'; e = { $_.Permission } }, @{ n = 'block now'; e = { $_.Block } },
-            @{ n = 'cannot change because'; e = { $_.CanBlock } } | Format-Table -AutoSize -Wrap | Out-Host
+            @{ n = 'cannot change because'; e = { $_.CanBlock } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
         $mode = if (-not $blocking) { '' } elseif ($ReportOnly) { 'Report-only' } else { 'On' }
         $ready = @($rows | Where-Object { -not $_.CanBlock })
         if ($ready.Count -eq 0) { Write-Host 'None of them can be changed by this tool; the reasons are above.' -ForegroundColor Yellow; break }
@@ -12238,7 +14756,7 @@ switch ($PSCmdlet.ParameterSetName) {
         $found = @($data.Rows | Where-Object { $tool = $_.Tool; $dev = $_.Device; @($BlockLocalAgent | Where-Object { $tool -like $_ }).Count -and @($ForDevice | Where-Object { $dev -like $_ }).Count })
         if ($found.Count -eq 0) { Write-Host 'No matching AI tool was found on those devices. Run -EndpointAi to see what is there.' -ForegroundColor Yellow; break }
         $found | Select-Object @{ n = 'tool'; e = { $_.Tool } }, @{ n = 'device'; e = { $_.Device } }, @{ n = 'risk'; e = { $_.Risk } }, @{ n = 'blocked'; e = { $_.Blocked } },
-            @{ n = 'files Defender would quarantine'; e = { (Get-LocalAgentBlockPaths $_) -join '; ' } }, @{ n = 'cannot block because'; e = { Test-LocalAgentBlockable $_ } } | Format-Table -AutoSize -Wrap | Out-Host
+            @{ n = 'files Defender would quarantine'; e = { (Get-LocalAgentBlockPaths $_) -join '; ' } }, @{ n = 'cannot block because'; e = { Test-LocalAgentBlockable $_ } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
         $ready = @($found | Where-Object { -not (Test-LocalAgentBlockable $_) -and $_.Blocked -ne 'Blocked' })
         if ($ready.Count -eq 0) { Write-Host 'Nothing to block: each match is already blocked or cannot be blocked.' -ForegroundColor Yellow; break }
         foreach ($r in $ready) { $w = Get-LocalAgentBlockWarning $r; if ($w) { Write-Warning ("{0} on {1}: {2}" -f $r.Tool, $r.Device, $w) } }
@@ -12251,7 +14769,7 @@ switch ($PSCmdlet.ParameterSetName) {
         $blocks = Get-LocalAgentBlocks
         $rules = @($blocks.Values | Where-Object { $name = [string]$_.displayName; $hit = $false; foreach ($tl in $UnblockLocalAgent) { foreach ($dv in $ForDevice) { if ($name -like ('*block {0} on {1}' -f $tl, $dv)) { $hit = $true } } }; $hit })
         if ($rules.Count -eq 0) { Write-Host 'No block rule made by this tool matches those names.' -ForegroundColor Yellow; break }
-        $rules | Select-Object @{ n = 'rule'; e = { $_.displayName } }, @{ n = 'id'; e = { $_.id } } | Format-Table -AutoSize | Out-Host
+        $rules | Select-Object @{ n = 'rule'; e = { $_.displayName } }, @{ n = 'id'; e = { $_.id } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
         if (-not (Confirm-Batch -Count $rules.Count -Action 'remove the block rule of')) { Write-Host 'Cancelled.'; break }
         Invoke-LocalAgentUnblock -Rules $rules
     }
@@ -12272,7 +14790,7 @@ switch ($PSCmdlet.ParameterSetName) {
             foreach ($r in $rows) {
                 Write-Host ("`n{0} on {1}: {2} risk" -f $r.Tool, $r.Device, $r.Risk) -ForegroundColor Cyan
                 $lines = @(Get-EndpointAiDetailRows $r)
-                $lines | Format-Table -AutoSize -Wrap | Out-Host
+                $lines | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
                 foreach ($l in $lines) { $evidenceRows.Add([pscustomobject]@{ Tool = $r.Tool; Device = $r.Device; Section = $l.Section; Item = $l.Item; Info = $l.Info }) }
             }
             Export-ActionLog -Records $evidenceRows.ToArray()
@@ -12295,13 +14813,13 @@ switch ($PSCmdlet.ParameterSetName) {
             foreach ($id in $ids) {
                 $rows = @($mine | Where-Object { $_.TitleId -eq $id })
                 Write-Host ("`n{0}: {1} event(s), {2} high, {3} medium" -f $data.Names[$id], $rows.Count, @($rows | Where-Object { $_.Risk -eq 'High' }).Count, @($rows | Where-Object { $_.Risk -eq 'Medium' }).Count) -ForegroundColor Cyan
-                if ($rows.Count) { $rows | Select-Object Time, User, App, Kind, Risk, Summary, Signals | Format-Table -AutoSize -Wrap | Out-Host }
+                if ($rows.Count) { $rows | Select-Object Time, User, App, Kind, Risk, Summary, Signals | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host }
             }
             Export-ActionLog -Records @($mine | Select-Object Time, Agent, User, App, Kind, Risk, Summary, Signals, Detail, Tools, Files, Web, Model, Prompts, Responses, Conversation, RecordId)
         } else {
             $sum = @(Get-AiActivitySummary -Activities $acts -NameById $data.Names)
             Write-Host ("`n{0} agent(s) with AI activity; {1} with a high-risk signal, {2} with a medium one." -f $sum.Count, @($sum | Where-Object { $_.Risk -eq 'High' }).Count, @($sum | Where-Object { $_.Risk -eq 'Medium' }).Count) -ForegroundColor Cyan
-            $sum | Select-Object Agent, Risk, Interactions, Users, High, Medium, LastActivity, TopSignals | Format-Table -AutoSize -Wrap | Out-Host
+            $sum | Select-Object Agent, Risk, Interactions, Users, High, Medium, LastActivity, TopSignals | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
             if ($data.Unmapped) { Write-Host ("{0} event(s) belong to an agent that is not in the catalog (for example a Microsoft 365 Copilot agent) and are not listed." -f $data.Unmapped) -ForegroundColor DarkGray }
             Write-Host 'Use -ForAgent <name> to see the events of one agent. Risk levels here come from the audit signals, not from Insider Risk Management.' -ForegroundColor DarkGray
             Export-ActionLog -Records @($sum | Select-Object Agent, TitleId, Risk, Interactions, Responses, Users, High, Medium, LastActivity, TopSignals)
@@ -12310,14 +14828,21 @@ switch ($PSCmdlet.ParameterSetName) {
     'Inventory' {
         $pk = @(Get-Packages -AgentsOnly:$AgentsOnly)
         Write-Host ("Reading Defender agent records for {0} package(s)..." -f $pk.Count) -ForegroundColor DarkGray
-        $indicatorMap = @{}
-        try { foreach ($r in (Get-RiskIndicatorRows -Packages $pk -Nodes @(Get-AgentRiskIndicators))) { foreach ($id in $r.Ids) { $indicatorMap[$id.ToLowerInvariant()] = $r.Indicators -join '; ' } } }
+        $indicatorMap = @{}; $nodes = @()
+        try { $nodes = @(Get-AgentRiskIndicators); foreach ($r in (Get-RiskIndicatorRows -Packages $pk -Nodes $nodes)) { foreach ($id in $r.Ids) { $indicatorMap[$id.ToLowerInvariant()] = $r.Indicators -join '; ' } } }
         catch { Write-Warning ('Risk indicators could not be read, so that column is empty: {0}' -f $_.Exception.Message) }
-        $rows = @(Get-InventoryRows -Packages $pk -InfoTable (Get-AgentInfoTable) -Deep:$Deep -WithPermissions:$WithPermissions -IndicatorMap $indicatorMap)
-        Write-Host ("`n{0} agent(s): {1} shared by a creator, {2} org-published, {3} with declared tools, {4} using MCP servers, {5} blocked." -f
+        $levelMap = @{}
+        try { $levelMap = Get-RiskLevelMap -Levels @(Get-AgentRiskLevels) -Nodes $nodes }
+        catch { Write-Warning ('Risk levels could not be read, so those columns are empty: {0}' -f $_.Exception.Message) }
+        $seenIndex = @{}
+        if ($Deep -and ($note = Get-DeepReadNote -Count $pk.Count)) { Write-Host $note -ForegroundColor Yellow }
+        if ($Deep) { try { $seenIndex = Get-ToolsSeen } catch { Write-Warning ('Tool calls could not be read, so ToolsCalled is empty: {0}' -f $_.Exception.Message) } }
+        $rows = @(Get-InventoryRows -Packages $pk -InfoTable (Get-AgentInfoTable) -Deep:$Deep -WithPermissions:$WithPermissions -IndicatorMap $indicatorMap -LevelMap $levelMap -SeenIndex $seenIndex)
+        Write-Host ("`n{0} agent(s): {1} shared by a creator, {2} org-published, {3} with declared tools, {4} using MCP servers, {6} with skills or MCP servers in their package,{7} {5} blocked." -f
             $rows.Count, @($rows | Where-Object { $_.Kind -eq 'Shared by a creator' }).Count, @($rows | Where-Object { $_.Kind -eq 'Org-published' }).Count,
-            @($rows | Where-Object { $_.ToolCount -gt 0 }).Count, @($rows | Where-Object { $_.McpServers }).Count, @($rows | Where-Object { $_.Status -eq 'Blocked' }).Count) -ForegroundColor Cyan
-        $rows | Select-Object Name, Kind, Platform, Status, Owner, ToolCount, McpServers | Format-Table -AutoSize | Out-Host
+            @($rows | Where-Object { $_.ToolCount -gt 0 }).Count, @($rows | Where-Object { $_.McpServers }).Count, @($rows | Where-Object { $_.Status -eq 'Blocked' }).Count,
+            @($rows | Where-Object { $_.PackageHolds }).Count, $(if ($Deep) { ' {0} seen calling tools,' -f @($rows | Where-Object { $_.ToolsCalled }).Count })) -ForegroundColor Cyan
+        $rows | Select-Object Name, Kind, Platform, Status, Owner, ToolCount, McpServers | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
         Export-ActionLog -Records $rows
     }
     'Policy' {
@@ -12333,7 +14858,7 @@ switch ($PSCmdlet.ParameterSetName) {
             $old = Get-Content -Raw -LiteralPath $CompareTo | ConvertFrom-Json
             $changes = @(Compare-Snapshot -Old $old -Current $catalog)
             Write-Host ("`nChanges since {0}: {1}" -f $old.takenAt, $changes.Count) -ForegroundColor Cyan
-            if ($changes.Count) { $changes | Sort-Object Change, Agent | Format-Table -AutoSize -Wrap | Out-Host }
+            if ($changes.Count) { $changes | Sort-Object Change, Agent | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host }
             if ($OutFile) { Export-ActionLog -Records $changes }
         }
         Save-Snapshot -Path $Snapshot -Packages $catalog
@@ -12343,7 +14868,7 @@ switch ($PSCmdlet.ParameterSetName) {
         $c = @(Get-DeleteCandidates -MinDays $MinDaysBlocked -HistoryPaths $History -IncludeUnknown:$IncludeUnknown)
         Write-Host ("`n{0} blocked agent(s) have been blocked {1}+ days{2}." -f $c.Count, $MinDaysBlocked, $(if ($IncludeUnknown) { ' (or for an unknown time)' } else { '' })) -ForegroundColor Cyan
         if ($c.Count -eq 0) { break }
-        $c | Format-Table -AutoSize | Out-Host
+        $c | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
         Export-ActionLog -Records $c
         Write-Host 'This tool does not delete agents: the catalog API has no delete. Delete them in the admin center (Agents > All agents > Delete, then Deleted > Permanently delete).' -ForegroundColor Yellow
     }
@@ -12359,7 +14884,7 @@ switch ($PSCmdlet.ParameterSetName) {
         $pending = @($targets | Where-Object { $_.availableTo -ne $want -or $AvailableTo -eq 'Some' })
         Write-Host ("{0} of {1} target(s) change to: {2}{3}" -f $pending.Count, $targets.Count, (Get-AccessLabel $want),
             $(if ($AvailableTo -eq 'Some') { if ($OwnerOnly) { ' (each agent''s owner)' } else { ' (' + (($entities | ForEach-Object { $_.Label }) -join '; ') + ')' } } else { '' })) -ForegroundColor Cyan
-        $targets | Select-Object displayName, id, @{ n = 'availableNow'; e = { Get-AccessLabel $_.availableTo } }, isBlocked | Format-Table -AutoSize | Out-Host
+        $targets | Select-Object displayName, id, @{ n = 'availableNow'; e = { Get-AccessLabel $_.availableTo } }, isBlocked | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
         if (-not (Confirm-Batch -Count $pending.Count -Action 'restrict')) { Write-Host 'Cancelled.'; break }
         Invoke-AvailabilityChange -Packages $pending -To $AvailableTo -Entities $entities -OwnerOnly:$OwnerOnly -IncludeDeployment:$IncludeDeployment
     }
@@ -12420,10 +14945,10 @@ switch ($PSCmdlet.ParameterSetName) {
         if ($withId.Count -eq 0) { break }
         $states = Get-AgentRiskStates @($withId | ForEach-Object { $_.agentIdentityId })
         Show-RiskPreview -Packages $withId -States $states
-        $pending = @($withId | Where-Object { $s = $states[[string]$_.agentIdentityId]; -not $s -or $s.State -in 'atRisk', 'confirmedCompromised' })
-        if ($pending.Count -eq 0) { Write-Host 'None of them has an active risk to dismiss.'; break }
-        if (-not (Confirm-Batch -Count $pending.Count -Action 'dismiss the Entra risk of')) { Write-Host 'Cancelled.'; break }
-        Invoke-AgentRiskAction -Packages $withId -Action dismiss -WaitSeconds $WaitSeconds
+        $pending = @($withId | Where-Object { $s = $states[[string]$_.agentIdentityId]; -not $s -or (Test-ActiveRisk -State $s.State -Level $s.Level) })
+        if ($pending.Count -eq 0) { Write-Host 'None of them has an active risk to clear.'; break }
+        if (-not (Confirm-Batch -Count $pending.Count -Action $(if ($ConfirmSafe) { 'confirm as safe' } else { 'dismiss the Entra risk of' }))) { Write-Host 'Cancelled.'; break }
+        Invoke-AgentRiskAction -Packages $withId -Action $(if ($ConfirmSafe) { 'confirmSafe' } else { 'dismiss' }) -WaitSeconds $WaitSeconds
     }
     'Ownerless' {
         $report = Get-OwnerReport -Packages @(Get-Packages)
@@ -12460,6 +14985,10 @@ switch ($PSCmdlet.ParameterSetName) {
     }
     'Undo' {
         if (-not (Test-Path -LiteralPath $Undo)) { throw "Log not found: $Undo" }
+        $script:UnrecordedLog = -not (Test-WrittenLog -Path $Undo)
+        if ($script:UnrecordedLog) {
+            Write-Warning ("This tool did not write {0} for your Windows account, or the file has changed since it did. Every row is still checked against the tenant, but some names in the tables below come from the file. Check each table before you answer: -Force does not answer for you." -f $Undo)
+        }
         $rows = if ($Undo -match '\.json$') { @(Get-Content -Raw -LiteralPath $Undo | ConvertFrom-Json) }
                 else { @(Import-Csv -LiteralPath $Undo) }
         $byId = @{}
@@ -12477,20 +15006,22 @@ switch ($PSCmdlet.ParameterSetName) {
         if ($permItems.Count -gt 0) {
             $permItems | Select-Object Agent, Server, @{ n = 'undo'; e = { if ($_.Change -eq 'Grant') { 'Add back' } else { 'Remove' } } }, Scope, @{ n = 'holder'; e = { $_.ClientName } },
                 @{ n = 'change'; e = { if ($_.Via -eq 'inheritance') { $s = ConvertFrom-InheritPatternJson $_.SetPattern; 'Inheritance back to {0}{1}' -f $s.Kind, $(if ($s.Kind -eq 'enumerated') { " ($(@($s.Scopes).Count) scopes)" }) }
-                                       elseif ($_.CreateScope) { 'Create the grant again' } else { 'Grant' } } } | Format-Table -AutoSize -Wrap | Out-Host
+                                       elseif ($_.CreateScope) { 'Create the grant again' } else { 'Grant' } } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
             if (Confirm-Batch -Count $permItems.Count -Action 'restore the MCP permissions of') { Invoke-McpPermissionChange -Changes $permItems }
         }
         $mcpItems = @(Select-McpUndoItems (ConvertTo-McpUndoItems $mcpChanges))
         if ($mcpItems.Count -gt 0) {
-            $mcpItems | Select-Object Agent, Server, IdentityId, @{ n = 'agentUsers'; e = { @($_.AgentUserIds).Count } }, @{ n = 'restoreTo'; e = { if ($_.Target) { $_.Target } else { 'Not blocked' } } } | Format-Table -AutoSize | Out-Host
+            $mcpItems | Select-Object Agent, Server, @{ n = 'identity'; e = { $_.IdentityName } }, IdentityId, @{ n = 'agentUsers'; e = { @($_.AgentUserIds).Count } }, @{ n = 'restoreTo'; e = { if ($_.Target) { $_.Target } else { 'Not blocked' } } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
             if (Confirm-Batch -Count $mcpItems.Count -Action 'restore the MCP block state of') { Invoke-McpBlockChange -Items $mcpItems }
         }
         if ($accessChanges.Count -gt 0) {
-            $accessChanges | Select-Object DisplayName, @{ n = 'now'; e = { Get-AccessLabel $_.NewAvailableTo } }, @{ n = 'restoreTo'; e = { Get-AccessLabel $_.WasAvailableTo } } | Format-Table -AutoSize | Out-Host
+            $accessChanges | Select-Object DisplayName, @{ n = 'now'; e = { Get-AccessLabel $_.NewAvailableTo } }, @{ n = 'restoreTo'; e = { Get-AccessLabel $_.WasAvailableTo } },
+                @{ n = 'usersAndGroups'; e = { $r = $_; @(foreach ($f in 'WasAllowed', 'WasAcquire') { if ($r.$f) { ConvertFrom-Json ([string]$r.$f) | Where-Object { $_ } } }).Count } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
             if (Confirm-Batch -Count $accessChanges.Count -Action 'restore access for') { Invoke-AccessRestore -Records $accessChanges }
         }
         if ($accountChanges.Count -gt 0) {
-            $accountChanges | Select-Object DisplayName, Action, User | Format-Table -AutoSize | Out-Host
+            Initialize-UserCache -Ids @($accountChanges | ForEach-Object { [string]$_.UserId })
+            $accountChanges | Select-Object DisplayName, Action, @{ n = 'User'; e = { $u = Get-UserInfo ([string]$_.UserId); if ($u.Exists) { $u.Upn } else { $_.UserId } } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
             if (Confirm-Batch -Count $accountChanges.Count -Action 'remove accountability for') { Invoke-AccountabilityRemove -Records $accountChanges }
         }
         if ($blockRules.Count -gt 0) {
@@ -12499,14 +15030,14 @@ switch ($PSCmdlet.ParameterSetName) {
             $blockRules = @($blockRules | Where-Object { $live.ContainsKey([string]$_.RuleId) })
         }
         if ($blockRules.Count -gt 0) {
-            $blockRules | Select-Object Tool, Device, RuleId | Format-Table -AutoSize | Out-Host
+            $blockRules | ForEach-Object { $live[[string]$_.RuleId] } | Select-Object @{ n = 'rule'; e = { $_.displayName } }, @{ n = 'id'; e = { $_.id } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
             Write-Warning 'Removing the rule stops further quarantines. Files Defender already quarantined stay quarantined until restored in Microsoft Defender.'
             if (Confirm-Batch -Count $blockRules.Count -Action 'remove the block rule of') {
                 Invoke-LocalAgentUnblock -Rules @($blockRules | ForEach-Object { $live[[string]$_.RuleId] })
             }
         }
         if ($riskChanges.Count -gt 0) {
-            $riskChanges | Select-Object DisplayName, @{ n = 'before'; e = { $_.WasRiskState } }, @{ n = 'now'; e = { $_.NowRiskState } } | Format-Table -AutoSize | Out-Host
+            $riskChanges | Select-Object DisplayName, @{ n = 'before'; e = { $_.WasRiskState } }, @{ n = 'now'; e = { $_.NowRiskState } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
             $note = Get-DismissNote $riskChanges
             if ($note) { Write-Warning $note }
             if (Confirm-Batch -Count $riskChanges.Count -Action 'dismiss the compromised flag of') { Invoke-AgentRiskDismiss -Records $riskChanges }
@@ -12519,7 +15050,10 @@ switch ($PSCmdlet.ParameterSetName) {
                 [pscustomobject]@{ Id = $r.Id; DisplayName = $r.DisplayName; CurrentOwnerId = $r.NewOwner; NewOwnerId = $prev.Id; NewOwnerUpn = $prev.Upn; Source = 'Undo' }
             }
             $back = @($back)
-            if ($back.Count -gt 0 -and (Confirm-Batch -Count $back.Count -Action 'reassign')) { Invoke-OwnerReassign -Items $back }
+            if ($back.Count -gt 0) {
+                $back | Select-Object DisplayName, @{ n = 'restoreOwner'; e = { $_.NewOwnerUpn } }, Id | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
+                if (Confirm-Batch -Count $back.Count -Action 'reassign') { Invoke-OwnerReassign -Items $back }
+            }
         }
         if ($changed.Count -eq 0) { if ($ownerChanges.Count -eq 0 -and $accessChanges.Count -eq 0 -and $accountChanges.Count -eq 0 -and $riskChanges.Count -eq 0 -and $blockRules.Count -eq 0 -and $mcpChanges.Count -eq 0 -and $permChanges.Count -eq 0) { Write-Host 'The log has no changes to undo.' }; break }
         $restore = @{ block = [System.Collections.Generic.List[object]]::new(); unblock = [System.Collections.Generic.List[object]]::new() }
@@ -12532,7 +15066,8 @@ switch ($PSCmdlet.ParameterSetName) {
         Write-Host ("Undo restores {0} package(s) to their state before the logged run." -f ($restore.block.Count + $restore.unblock.Count)) -ForegroundColor Cyan
         foreach ($verb in 'block', 'unblock') {
             if ($restore[$verb].Count -eq 0) { continue }
-            $restore[$verb] | Select-Object displayName, id, isBlocked | Format-Table -AutoSize | Out-Host
+            $restore[$verb] | Select-Object displayName, id, isBlocked | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
+            Show-NotifyPreview -Packages $restore[$verb] -Action $verb
             if (-not (Confirm-Batch -Count $restore[$verb].Count -Action $verb)) { Write-Host 'Cancelled.'; continue }
             Invoke-PackageAction -Packages $restore[$verb] -Action $verb
         }
@@ -12548,8 +15083,9 @@ switch ($PSCmdlet.ParameterSetName) {
         $pending = @($targets | Where-Object { [bool]$_.isBlocked -ne ($Action -eq 'block') })
         Write-Host ("{0} package(s) from the file{1}." -f $targets.Count,
             $(if ($Action -ne 'list') { "; $($pending.Count) need $Action" } else { '' })) -ForegroundColor Cyan
-        $targets | Select-Object displayName, id, isBlocked | Format-Table -AutoSize | Out-Host
+        $targets | Select-Object displayName, id, isBlocked | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host
         if ($Action -eq 'list') { break }
+        Show-NotifyPreview -Packages $pending -Action $Action
         if (-not (Confirm-Batch -Count $pending.Count -Action $Action)) { Write-Host 'Cancelled.'; break }
         Invoke-PackageAction -Packages $targets -Action $Action
     }
@@ -12558,7 +15094,8 @@ switch ($PSCmdlet.ParameterSetName) {
         $targets = @(Resolve-Packages $(if ($verb -eq 'block') { $Block } else { $Unblock }))
         $pending = @($targets | Where-Object { [bool]$_.isBlocked -ne ($verb -eq 'block') })
         Write-Host ("{0} of {1} target(s) need {2}." -f $pending.Count, $targets.Count, $verb) -ForegroundColor Cyan
-        if ($Impact) { Show-ImpactPreview $targets } else { $targets | Select-Object displayName, id, isBlocked | Format-Table -AutoSize | Out-Host }
+        if ($Impact) { Show-ImpactPreview $targets } else { $targets | Select-Object displayName, id, isBlocked | ConvertTo-ConsoleSafe | Format-Table -AutoSize | Out-Host }
+        Show-NotifyPreview -Packages $pending -Action $verb
         if (-not (Confirm-Batch -Count $pending.Count -Action $verb)) { Write-Host 'Cancelled.'; break }
         $recs = @(Invoke-PackageAction -Packages $targets -Action $verb -PassThru)
         if ($RevokeSessions) { Invoke-SessionRevokeAfter -Records $recs -Packages $targets }
@@ -12567,8 +15104,8 @@ switch ($PSCmdlet.ParameterSetName) {
         $catalog = @(Get-Packages -AgentsOnly:$AgentsOnly)
         if ($catalog.Count -eq 0) { throw 'No packages returned (check the Agent 365 license / permissions).' }
         $picked = Invoke-Picker -Packages $catalog -Title "Select agents to $Action (Ctrl/Shift for multiple), then OK"
-        if ($Action -eq 'list') { $picked | Format-Table displayName, id, isBlocked -AutoSize }
-        else { Invoke-PackageAction -Packages $picked -Action $Action }
+        if ($Action -eq 'list') { $picked | ConvertTo-ConsoleSafe | Format-Table displayName, id, isBlocked -AutoSize }
+        else { Show-NotifyPreview -Packages $picked -Action $Action; Invoke-PackageAction -Packages $picked -Action $Action }
     }
     'Stale'   {
         $matched = @(Get-StalePackages -Days $StaleDays -By $By -AgentsOnly:$AgentsOnly -IncludeNeverSeen:$IncludeNeverSeen)
@@ -12592,6 +15129,7 @@ switch ($PSCmdlet.ParameterSetName) {
             if ($matched.Count -eq 0) { Write-Host 'Nothing selected.'; break }
         }
 
+        Show-NotifyPreview -Packages $matched -Action $Action
         if (-not (Confirm-Batch -Count $matched.Count -Action $Action -Implied:$Pick)) { Write-Host 'Cancelled.'; break }
         Invoke-PackageAction -Packages $matched -Action $Action
     }
@@ -12612,6 +15150,7 @@ switch ($PSCmdlet.ParameterSetName) {
             $matched = @(Invoke-Picker -Packages $matched -Title "Risky agents to $Action - select which (Ctrl/Shift), then OK")
             if ($matched.Count -eq 0) { Write-Host 'Nothing selected.'; break }
         }
+        Show-NotifyPreview -Packages $matched -Action $Action
         if (-not (Confirm-Batch -Count $matched.Count -Action $Action -Implied:$Pick)) { Write-Host 'Cancelled.'; break }
         Invoke-PackageAction -Packages $matched -Action $Action
     }

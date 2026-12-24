@@ -19,9 +19,11 @@ A single PowerShell tool for Microsoft Agent 365 and Microsoft 365 Copilot admin
 - [Guides](#guides)
   - [Find and inspect agents](#find-and-inspect-agents)
   - [Block, unblock and undo](#block-unblock-and-undo)
+  - [Tell owners and sponsors](#tell-owners-and-sponsors)
   - [Find stale agents](#find-stale-agents)
   - [Find risky agents](#find-risky-agents)
   - [Risk indicators](#risk-indicators)
+  - [Requests and policy templates](#requests-and-policy-templates)
   - [Ownership](#ownership)
   - [Entra accountability](#entra-accountability)
   - [Restrict who can use an agent](#restrict-who-can-use-an-agent)
@@ -33,6 +35,7 @@ A single PowerShell tool for Microsoft Agent 365 and Microsoft 365 Copilot admin
   - [Agent users and licenses](#agent-users-and-licenses)
   - [Purview policy hits on agents](#purview-policy-hits-on-agents)
   - [MCP access and per-agent MCP blocks](#mcp-access-and-per-agent-mcp-blocks)
+  - [Plugins, skills and MCP servers in the catalog](#plugins-skills-and-mcp-servers-in-the-catalog)
   - [Revoke an agent's sessions](#revoke-an-agents-sessions)
   - [Policy file](#policy-file)
   - [Snapshots and change reports](#snapshots-and-change-reports)
@@ -49,11 +52,12 @@ A single PowerShell tool for Microsoft Agent 365 and Microsoft 365 Copilot admin
 
 | Area | What it does | Main parameters |
 | --- | --- | --- |
-| Inventory | List every agent, show the full record of one, export one row per agent with tools, MCP servers, sharing and permissions | `-List`, `-Detail`, `-Inventory` |
+| Inventory | List every agent, show the full record of one, with its tools, MCP servers, skills, tags, usage and users; export one row per agent | `-List`, `-Detail`, `-Inventory` |
 | Block and unblock | Block or unblock agents by name or id, from a picker, or from a CSV; reverse any run from its log | `-Block`, `-Unblock`, `-Select`, `-FromCsv`, `-Undo` |
 | Stale agents | Find agents with no usage telemetry, or an old manifest, and block them | `-Stale` |
 | Risky agents | Find agents with Defender AI-security alerts or detections, ranked by severity, and block them | `-Risky` |
-| Risk indicators | Defender's posture risk indicators per agent, such as an active threat, weak instructions or privileged access, and Entra ID Protection's risk detections, such as a sign-in spike | `-RiskIndicators` |
+| Risk level and indicators | Defender's risk level per agent with its exposure, blast radius and runtime parts, the indicators behind it, and Entra ID Protection's risk detections, such as a sign-in spike | `-RiskIndicators` |
+| Requests | The agents waiting for an administrator, approving them with a policy template and an audience, or rejecting them; and the policy templates of the tenant | `-PendingRequests`, `-ApproveRequest`, `-RejectRequest`, `-PolicyTemplates` |
 | Ownership | Propose an owner for shared agents whose owner is missing, or assign one by hand | `-Ownerless`, `-Reassign` |
 | Accountability | Give Entra agent identities a sponsor (and optionally an owner), proposed from the owner chain | `-Accountability`, `-AddSponsor` |
 | Access scope | Restrict who can use an agent (nobody, owner only, named users and groups) as a softer step than blocking | `-Restrict` |
@@ -61,13 +65,15 @@ A single PowerShell tool for Microsoft Agent 365 and Microsoft 365 Copilot admin
 | Agent users | Which users interacted with which agent in the last 7, 14 or 30 days, and whether each has an Agent 365 or E7 license | `-AgentUsers` |
 | Policy hits | Which Purview policies fired on which agents: DLP rule matches and DLP or Insider Risk alerts over the last 7, 14 or 30 days | `-AgentPolicyHits` |
 | MCP access | Which MCP servers and tools each agent may reach, sets up and calls; a Conditional Access block for chosen agents and one server; and removing, granting or allowing only chosen MCP servers in the agents' Entra permissions | `-McpAccess`, `-BlockMcp`, `-UnblockMcp`, `-Via Permission` |
+| Plugins and skills | Every plugin, skill and MCP server package in the catalog, what it holds, whether it is blocked and which can be blocked; and those of local agents on devices, with which of their MCP servers are in the registry | `-CatalogTools`, `-Block` |
 | Endpoint AI | Discover local AI agents and shadow AI on Defender-onboarded devices, with their telemetry and risk, and block one on a device | `-EndpointAi`, `-BlockLocalAgent`, `-UnblockLocalAgent` |
 | Containment | Verify the Entra identity is disabled with a block, preview who would lose an agent, list long-blocked agents | `-DisableIdentity`, `-Impact`, `-DeleteCandidates` |
-| Compromise response | Confirm an agent's Entra identity as compromised in Entra ID Protection, or dismiss the risk, and end the sessions of its user accounts | `-ConfirmCompromised`, `-DismissRisk`, `-RevokeSessions` |
+| Notifications | Email the owners and sponsors of the agents a run blocked or unblocked | `-Notify` |
+| Compromise response | Confirm an agent's Entra identity as compromised in Entra ID Protection, dismiss the risk or confirm the agent as safe, and end the sessions of its user accounts | `-ConfirmCompromised`, `-DismissRisk`, `-ConfirmSafe`, `-RevokeSessions` |
 | Conditional Access | See what really stops each agent, per way it signs in, from Entra's What If evaluator and its real sign-ins | `-CheckConditionalAccess` |
 | Policy | Declare rules once, review the plan, apply it | `-Policy`, `-Apply` |
 | Snapshots | Save the inventory and report what changed since an earlier one | `-Snapshot`, `-CompareTo` |
-| Console | A desktop app laid out like the Agent 365 portal: Home, All agents, Shadow AI, Tools, Users, and Security pages for alerts with response actions, built-in hunting queries, Purview audit, policy hits and Conditional Access | `-Gui` |
+| Console | A desktop app laid out like the Agent 365 portal: Home, All agents, Requests, Shadow AI, Tools, Plugins and skills, Users, and Security pages for alerts with response actions, built-in hunting queries, Purview audit, policy hits and Conditional Access | `-Gui` |
 
 ## Requirements
 
@@ -83,12 +89,12 @@ A single PowerShell tool for Microsoft Agent 365 and Microsoft 365 Copilot admin
 1. [Download the latest version](https://github.com/AkramMSFT/Agent365-Bulk-Actions/archive/refs/heads/main.zip) and extract the ZIP. **Code > Download ZIP** on this page gives you the same file.
 2. Double-click **`Start-Console.cmd`** in the extracted folder. It needs [PowerShell 7](https://aka.ms/powershell) (`winget install Microsoft.PowerShell`), and it says so if you do not have it.
 
-Windows blocks scripts downloaded from the internet, and a script cannot unblock itself. `Start-Console.cmd` unblocks the files in the tool's folder and opens the console, leaving your execution policy as it is. Windows may ask you to confirm the first time, because the file came from the internet: select **Run**, or **More info > Run anyway**. The first run also installs the Graph module if it is missing and opens the Microsoft sign-in window.
+Windows blocks scripts downloaded from the internet, and a script cannot unblock itself. `Start-Console.cmd` unblocks the tool's script, and nothing else in the folder, and opens the console, leaving your execution policy as it is. It runs PowerShell from the system path only, so a program named like it in the same folder is never started in its place. Windows may ask you to confirm the first time, because the file came from the internet: select **Run**, or **More info > Run anyway**. The first run also installs the Graph module if it is missing and opens the Microsoft sign-in window.
 
-**To use the command line instead,** open PowerShell 7 in that folder and unblock the files once. Without this step, Windows stops the script with *cannot be loaded, not digitally signed*.
+**To use the command line instead,** open PowerShell 7 in that folder and unblock the script once. Without this step, Windows stops the script with *cannot be loaded, not digitally signed*.
 
 ```powershell
-Get-ChildItem -Recurse -File | Unblock-File
+Unblock-File .\Agent365-Bulk-Actions.ps1
 
 # Sign in (every permission the tool can use; later runs reuse it without a prompt)
 .\Agent365-Bulk-Actions.ps1 -SignIn
@@ -114,13 +120,13 @@ The tool signs in with delegated permissions and requests only what the chosen m
 
 | Permission | Needed for |
 | --- | --- |
-| `CopilotPackages.Read.All` | Read-only modes (`-List`, `-Detail`, `-Inventory`, `-Snapshot`, and any mode with `-Action list`) |
-| `CopilotPackages.ReadWrite.All` | Blocking, unblocking, reassigning and restricting agents |
-| `ThreatHunting.Read.All` | Activity-based staleness, risky agents, risk indicators, inventory details, delete candidates, policies, Endpoint AI |
+| `CopilotPackages.Read.All` | Read-only modes (`-List`, `-Detail`, `-Inventory`, `-Snapshot`, `-PendingRequests`, `-PolicyTemplates`, and any mode with `-Action list`) |
+| `CopilotPackages.ReadWrite.All` | Blocking, unblocking, reassigning and restricting agents, and approving or rejecting requests |
+| `ThreatHunting.Read.All` | Activity-based staleness, risky agents, risk indicators, inventory details, delete candidates, policies, Endpoint AI, `-CatalogTools -OnDevices` |
 | `User.Read.All`, `AgentIdentity.Read.All` | Ownership, accountability, inventory and the console |
 | `AgentIdentity.EnableDisable.All` | `-DisableIdentity` when the tool has to disable an identity itself, and the console |
 | `AgentIdentity.ReadWrite.All` | Adding sponsors or owners to agent identities. Needs the Agent ID Administrator role. The console asks for it only when you use that action. |
-| `IdentityRiskyAgent.ReadWrite.All` | Reading an agent identity's Entra risk and confirming it compromised or dismissing the risk. Needs the Security Administrator role. The console asks for it only when you use that action. |
+| `IdentityRiskyAgent.ReadWrite.All` | Reading an agent identity's Entra risk, confirming it compromised or safe, or dismissing the risk. Needs the Security Administrator role. The console asks for it only when you use that action. |
 | `CustomDetection.ReadWrite.All` | Blocking a local AI agent on a device (a Defender custom detection rule) and reading which are blocked. Needs a Defender role that manages custom detections and can remediate files. The console asks for it only when you use that action. |
 | `Policy.Read.All` | Reading Conditional Access policies (`-CheckConditionalAccess`, `-McpAccess`). The console asks for it only when you use that action. |
 | `Policy.ReadWrite.ConditionalAccess` | Blocking an MCP server for chosen agents (`-BlockMcp`, `-UnblockMcp`, the console's MCP access window). Needs the Conditional Access Administrator role. The console asks for it only when you use that action. |
@@ -131,7 +137,8 @@ The tool signs in with delegated permissions and requests only what the chosen m
 | `SecurityAlert.Read.All` | Reading DLP and Insider Risk alerts (`-AgentPolicyHits`). |
 | `IdentityRiskEvent.Read.All` | Optional for `-RiskIndicators`, the **Risk** tab of **Details...** and the console's *Entra risk* column: Entra ID Protection's risk detections for agents. It needs a role such as Security Reader and an administrator's consent, and is part of `-SignIn`. Without it the rest still shows. |
 | `User.RevokeSessions.All` | Ending the sessions of agents' user accounts (`-RevokeSessions`, the console's **Revoke sessions...**). Needs an Entra role that can manage those accounts. The console asks for it only when you use that action. |
-| `Group.Read.All` | Naming a group in `-AllowGroups`, a policy rule, or the console's group picker |
+| `Mail.Send` | Emailing owners and sponsors from your own mailbox (`-Notify`, **Email the owners and sponsors** in the console's confirmation). Asked for only when you use it; not part of `-SignIn`. The account needs an Exchange Online mailbox. |
+| `Group.Read.All` | Naming a group in `-AllowGroups` (with `-Restrict` or `-ApproveRequest`), a policy rule, or the console's group picker |
 | `Application.Read.All`, `DelegatedPermissionGrant.Read.All` | Reading the permissions an agent identity holds (`-Detail`, `-Inventory -WithPermissions`, `-McpAccess`). The console shows the same data when these permissions have been consented for your account. |
 | `AuditLogsQuery.Read.All` | AI activity (`-AiActivity`, the console's AI activity tab, `aiActivity` policy rules). Needs admin consent and a Purview audit role such as Audit Reader. |
 
@@ -159,11 +166,15 @@ With your own app, `-SignIn` asks only for what the app was granted. A mode that
 - **Preview first.** `-WhatIf` shows what would happen. `-Action list` shows the matched set without acting.
 - **One confirmation per batch.** Each write mode lists its targets and asks once. `-Force` skips the question. A selection made in a picker counts as confirmation.
 - **A log you can undo.** `-OutFile run.csv` (or `.json`) records every agent with the state it had before the change. `-Undo run.csv` restores block state, owners and access scope, removes sponsors or owners the run added, dismisses a compromised flag the run set, removes local AI agent block rules, puts MCP blocks back the way they were, adds back MCP permissions a run removed (creating a deleted grant again) or removes those it granted, and sets a blueprint back to passing on what it did. All changes of one run go into one log, even when the run writes it more than once.
-- **An edited log cannot widen an undo.** Before a log drives any write, every row is checked: the agent must be in the catalog, Entra ids must be ids, an identity must be that agent's own, and values must be ones the tool writes. MCP rows are confirmed in Entra (an agent identity or blueprint, agent user accounts only, an MCP server), and block rules must be ones the tool made. Rows that fail are named and left out, and agents are shown with their names from the catalog.
+- **An edited log cannot widen an undo.** Before a log drives any write, every row is checked: the agent must be in the catalog, Entra ids must be ids, an identity must be that agent's own, and values must be ones the tool writes. MCP rows are confirmed in Entra (an agent identity or blueprint, agent user accounts only, an MCP server), and block rules must be ones the tool made. Rows that fail are named and left out. Agents are shown with their names from the catalog, and the principals, users and rules a table names come from Entra and Defender, not from the file.
+- **A log the tool did not write asks before every change.** The tool records the SHA-256 hash of each log it writes, in `%LOCALAPPDATA%\Agent365-Bulk-Actions\written-logs.json`. `-Undo` with any other log, or with one changed since, warns, shows each table and asks before each change, even with `-Force`. Where nobody can answer, as in a scheduled task, it changes nothing.
 - **MCP permission changes touch MCP scopes only.** A change adds or removes one MCP scope (`Tools.ListInvoke.All` or `McpServers.<Name>.All`) and keeps every other scope in the grant. An undo row must name exactly one MCP scope, its client must be an agent identity or blueprint principal, its resource an MCP server that publishes that scope, and its logged scopes may hold nothing but MCP scopes and what the grant holds now, so an edited log cannot add a permission such as `Directory.ReadWrite.All`. For a change of what a blueprint passes on, the inheritance before and after must be ones the tool writes, differ only by MCP scopes and differ in that scope, Entra must confirm the agent identity blueprint and an MCP server that publishes every scope named, and the blueprint must still pass on what the run left.
 - **Exports are safe to open in Excel.** A cell that starts with `=`, `+`, `-` or `@` is written with a leading apostrophe, so an agent name or page title from the tenant cannot run as a formula.
+- **Names cannot rewrite the screen.** Control characters and text-direction marks in names from the tenant show as `?` in the terminal, so a name built from them cannot hide or change rows of the table shown before a change.
+- **The token goes to Microsoft Graph only.** Every request must go to `https://graph.microsoft.com`, and a path holding a `.` or `..` segment is refused, so an id from the tenant or a file cannot point a change at another endpoint. See [SECURITY.md](SECURITY.md) for what the tool keeps on disk and what it connects to.
 - **Revoking sessions is the exception.** It cannot be undone and needs nothing undone: the agent signs in again, subject to any block in place. It writes a log of its own (`name-revoke.csv` beside `-OutFile`) so the log of the block it follows stays usable by `-Undo`.
 - **Agents already in the target state are skipped.**
+- **Emails are off unless you ask for them.** `-Notify` lists who would be told before the confirmation, writes to nobody else, and sends after the change is made. An email cannot be undone. If one fails, the block stays and the log says so.
 - **Throttling is handled.** HTTP 429 and transient 5xx responses are retried with the service's delay; large reads are batched and writes are paced.
 - **Errors say why.** A failed call shows the service's own error code and message and the request that failed.
 
@@ -199,16 +210,31 @@ On each run the tool ensures the `Microsoft.Graph.Authentication` module is pres
 .\Agent365-Bulk-Actions.ps1 -Inventory -Deep -WithPermissions -OutFile .\inventory-full.csv
 ```
 
-The picture is assembled from four places, because no single API holds all of it:
+The picture is assembled from five places, because no single API holds all of it:
 
 | Source | What it provides |
 | --- | --- |
-| Catalog package | Kind (shared by a creator, org-published, Microsoft, partner), platform, publisher, version, dates, owner, who can use it, deployment, usage |
-| Defender `AgentsInfo` | Declared tools (type, authentication, approval mode), MCP servers, data sources, capabilities, channels, model, sharing, publish and lifecycle status |
+| Catalog package | Kind (shared by a creator, org-published, Microsoft, partner), platform, publisher, version, dates, owner, who can use it, deployment, usage, who used it, and the skills, MCP servers and their tools inside the package |
+| Defender `AgentsInfo` | Declared tools (type, authentication, approval mode), MCP servers, data sources, capabilities, channels, model, sharing, publish and lifecycle status, tags, risk level |
+| Defender `CloudAppEvents` | The tools the agent called in the last 30 days |
 | Entra | The agent identity, its owners and sponsors, and the permissions held by the identity and inherited from its blueprint |
 | Defender alerts and detections | The agent's risk signals for the last 30 days |
 
-`-Inventory` makes one catalog call and one Defender query. `-Deep` adds one call per agent for usage and availability, and `-WithPermissions` adds the identity's permissions, so both take longer on a large catalog. Fields a tenant does not populate are left blank.
+`-Inventory` makes one catalog call and a few Defender queries. `-Deep` adds one call per agent for usage, availability and what its package holds, and the tools called; `-WithPermissions` adds the identity's permissions. Microsoft's catalog service answers about one detail request a second over a long run, so `-Deep` took 17 minutes for 858 agents, where the plain inventory took 15 seconds. Fields a tenant does not populate are left blank.
+
+**Tools, MCP servers and skills of an agent.** No single source lists them all, so the **Tools and skills** tab of **Details...**, `-Detail` and `-Inventory -Deep` put three together:
+
+| Shown as | What it is | What it misses |
+| --- | --- | --- |
+| Declared (its type, such as `api_action`) | What the agent's maker set up, from Defender | Defender fills it mainly for Copilot Studio and Foundry agents. It has no skills for any agent in the tenant this was built against. |
+| In its package | The skills, plugins and MCP servers in the agent's catalog package, and the tools those servers list | Agents whose package holds none, which is most agents built in the tenant |
+| Seen in calls | Tools the agent called in the last 30 days whose name is not in the two lists above | Agents that report no telemetry, and tools that were not called |
+
+A tool that was called can have another name in the telemetry than in the agent's settings, for example `SendEmailV2` for *Send an email (V2)*. A tool under **Seen in calls** is therefore something to look into, not proof of an undeclared tool. An empty list means that none of the three sources knows a tool, not that the agent has none. For the tools of local agents, see [Endpoint AI](#endpoint-ai-local-agents-and-shadow-ai) and [MCP servers of local agents](#mcp-servers-of-local-agents); for what can be blocked, see [Plugins, skills and MCP servers in the catalog](#plugins-skills-and-mcp-servers-in-the-catalog).
+
+**Who used an agent.** *Used by (30 days)* lists up to 50 users with their runs in the last 30 and 7 days and when they last used it, from the catalog's usage report. Not every agent has one.
+
+**Tags** are the ones set on an agent in the Microsoft 365 admin center. They can be read but not changed here, because no public API sets them.
 
 The **Platform** column shows the catalog's platform when it names one (Copilot Studio, Foundry, Microsoft 365 Copilot Agent Builder, Amazon Bedrock, Google Vertex AI, Salesforce, SharePoint). Agents onboarded through the Agent 365 SDK are reported as `Not Available` by the catalog and `Other` by Defender, so they are recognised by their Entra agent identity and shown as **A365 SDK agent**; remaining store packages show as **Microsoft 365 app**.
 
@@ -224,9 +250,26 @@ The **Platform** column shows the catalog's platform when it names one (Copilot 
 .\Agent365-Bulk-Actions.ps1 -FromCsv .\agents.csv -OutFile .\run.csv            # every agent in a CSV (Id or DisplayName column)
 .\Agent365-Bulk-Actions.ps1 -Undo .\run.csv                                     # reverse a whole run from its log
 .\Agent365-Bulk-Actions.ps1 -Block "Contoso HR Agent" -RevokeSessions          # block, then end its user accounts' sessions
+.\Agent365-Bulk-Actions.ps1 -Block "Contoso HR Agent" -Notify                  # block, then email its owners and sponsors
 ```
 
 Blocking is fully reversible with `-Unblock`. Add `-RevokeSessions` to apply it at once; see [Revoke an agent's sessions](#revoke-an-agents-sessions).
+
+### Tell owners and sponsors
+
+```powershell
+.\Agent365-Bulk-Actions.ps1 -Block "Contoso HR Agent" -Notify -WhatIf          # who would be emailed; nothing is sent
+.\Agent365-Bulk-Actions.ps1 -Stale -StaleDays 60 -Notify -NotifyReason "Not used for 60 days" -NotifyContact ai-admins@contoso.com -OutFile .\run.csv
+.\Agent365-Bulk-Actions.ps1 -Undo .\run.csv -Notify                            # reverse the run and tell the same people
+```
+
+`-Notify` works with every mode that blocks or unblocks agents. In the console, tick **Email the owners and sponsors** in the confirmation.
+
+- **Who gets it.** The agent's owner, and the owners and sponsors of its Entra identity. Each person gets one email that lists all of their agents. Disabled accounts, agents' own accounts, people with no email address and groups are left out, and the preview names each agent nobody can be emailed about. Most store and Microsoft agents have no owner in your tenant.
+- **What it says.** Which agents were blocked or unblocked, whether their Entra identity was disabled too (known only with `-DisableIdentity`), your `-NotifyReason`, and who to contact. Without `-NotifyContact`, replies come to you.
+- **When not to use it.** When an agent may be compromised, its owner's account may be too. Leave `-Notify` out and speak to the owner another way.
+- **In the log.** The `Notified` column records who was emailed, for which agent an email failed, and why nobody was told.
+- **What it does not cover.** Blocks made in the Microsoft 365 admin center or by another tool. Microsoft documents a notification of its own to the creator when a Copilot Studio agent is blocked in the admin center.
 
 ### Find stale agents
 
@@ -274,23 +317,44 @@ Not every signal can be attributed to a catalog agent. Defender for AI Services 
 ### Risk indicators
 
 ```powershell
-.\Agent365-Bulk-Actions.ps1 -RiskIndicators                              # count per indicator and per Entra detection, then the agents
+.\Agent365-Bulk-Actions.ps1 -RiskIndicators                              # count per risk level, indicator and Entra detection, then the agents
 .\Agent365-Bulk-Actions.ps1 -RiskIndicators -OutFile .\indicators.csv    # every agent Defender assessed
 ```
 
-Microsoft Defender rates each AI agent's posture from risk indicators, the conditions in the **Risk indicators** column of its AI agents page. Security Exposure Management keeps them as flags on each agent's node in the exposure graph (`ExposureGraphNodes` in Advanced Hunting), with the registry id that ties the node to its catalog entry, so the tool can list them. One agent's indicators also appear on the **Risk** tab of **Details...**, in `-Detail` and in `-Inventory`, and the console's Hunting page has the query as **Agent risk indicators**.
+Microsoft Defender gives each AI agent a **risk level**, made of three parts: *exposure* (how easily it can be reached or misused), *blast radius* (what it could do with its access) and *runtime* (security alerts on it). The tool shows the level, its parts, and Defender's recommendations for the agent. They come from the `AgentRisk` column of `AgentsInfo` in Advanced Hunting, which Microsoft's schema reference does not list yet; where a tenant does not have it, the level stays blank and the rest still shows. Agents on a platform Defender does not rate say *Not applicable*.
+
+Behind the level are risk indicators, the conditions in the **Risk indicators** column of Defender's AI agents page. Security Exposure Management keeps them as flags on each agent's node in the exposure graph (`ExposureGraphNodes` in Advanced Hunting), with the registry id that ties the node to its catalog entry, so the tool can list them. One agent's level and indicators also appear on the **Risk** tab of **Details...**, in `-Detail` and in `-Inventory`, and the console's Hunting page has the queries as **Agent risk levels** and **Agent risk indicators**.
 
 In the console, all of it is on **All agents**:
 
-- **Columns.** The **Risk indicator columns** checkbox adds *Risk indicators* and *Entra risk*. Sorting puts active threats and detections still at risk first, and each column has its funnel filter.
-- **Filter.** The *Indicators* dropdown lists the agents with an indicator besides *Published agent*, with an active threat, or still at risk in Entra.
-- **Home.** The **Agents with risk indicators** card counts them and opens that list.
+- **Columns.** The **Risk columns** checkbox adds *Risk level*, *Exposure*, *Blast radius*, *Runtime*, *Risk indicators* and *Entra risk*. Sorting puts the highest level, active threats and detections still at risk first, and each column has its funnel filter.
+- **Filter.** The *Risk level* dropdown lists the agents at High, at Medium or higher, with an indicator besides *Published agent*, with an active threat, or still at risk in Entra.
+- **Home.** The **Agents at Medium or High risk** card counts them and opens that list.
 
 - **What they are.** Conditions such as *Active threat* (alerts on the agent), *Weak instructions*, *Privileged business system access*, *Agent with high autonomy*, *Coordinator agent*, *No authentication*, *No guardrails* and *Data exfiltration risk*. The names come from the data, so a new indicator appears without a change to the tool. *Published agent* is an indicator too, but most agents carry it, so the list leaves out agents that have nothing else.
-- **What is not there.** Defender combines the indicators into a risk level using severities that are not in the data, so the tool shows the indicators, not the level. Security recommendations are not there either.
-- **Not the same as risky agents.** `-Risky` reads alerts and detections over 30 days. These indicators describe the agent's configuration and access as Defender assesses it now; *Active threat* is where the two meet.
+- **Not the same as risky agents.** `-Risky` reads alerts and detections over 30 days. The level and indicators describe the agent as Defender assesses it now; the runtime part and *Active threat* are where the two meet.
 - **Entra's risk detections.** With `IdentityRiskEvent.Read.All`, the list and the **Risk** tab also show why Microsoft Entra ID Protection rated an agent at risk over the last 90 days: *Sign-in spike*, *Unfamiliar resource access*, *Failed access attempt*, *Suspicious credential usage*, *Entra directory reconnaissance*, *Early life malicious activity*, *Microsoft Entra threat intelligence*, *Confirmed compromised* and *Unified risk signals* (Entra combining signals from other Microsoft security products, such as Security for AI in Defender, into the agent's risk), each with its level, its state and when it was detected. A detection on an agent's user account is shown on its agent, and one for a blueprint or for an agent Defender has not assessed gets a row of its own. These are the detections behind the risk level a Conditional Access policy on agent risk acts on; when an agent acts for a person, Entra counts the activity against that person instead.
-- **Requirements.** `ThreatHunting.Read.All`. Defender assesses the indicators with Microsoft 365 E7, or Agent 365, and security for AI agents enabled. Entra's detections need `IdentityRiskEvent.Read.All` (part of `-SignIn`) and a role such as Security Reader.
+- **Requirements.** `ThreatHunting.Read.All`. Defender assesses the level and the indicators with Microsoft 365 E7, or Agent 365, and security for AI agents enabled. Entra's detections need `IdentityRiskEvent.Read.All` (part of `-SignIn`) and a role such as Security Reader.
+
+### Requests and policy templates
+
+```powershell
+.\Agent365-Bulk-Actions.ps1 -PendingRequests                                    # agents waiting for an administrator
+.\Agent365-Bulk-Actions.ps1 -PolicyTemplates                                    # the policy templates of the tenant
+.\Agent365-Bulk-Actions.ps1 -PolicyTemplates -Template "Contoso baseline"       # the policies in one template
+.\Agent365-Bulk-Actions.ps1 -ApproveRequest "Contoso HR Agent" -Template "Contoso baseline" -AvailableTo Some -AllowGroups "HR team" -WhatIf
+.\Agent365-Bulk-Actions.ps1 -ApproveRequest "Contoso HR Agent" -Template "Contoso baseline" -AvailableTo None -Comment "Approved, opening it next week"
+.\Agent365-Bulk-Actions.ps1 -RejectRequest "Contoso HR Agent" -Comment "Add a data source owner first"
+```
+
+These are the requests under **Agents > All agents > Requests** in the Microsoft 365 admin center: agents that someone asked to publish, update or activate, or to get access to. In the console they are on **Agents > Requests**, and a card on **Home** counts them.
+
+- **Approving.** An approved agent gets the policy template you name in `-Template`. You also say who can use it with `-AvailableTo`: `None`, `Some` (the users and groups in `-AllowUsers` and `-AllowGroups`) or `All`. There is no default here, so an approval never opens an agent to more people than you named. A request for access is different: approving it only lets in the people who asked.
+- **Rejecting.** `-RejectRequest` works for requests to publish or update. The API has no rejection for the other kinds; the tool says so and leaves them as they are.
+- **No undo.** Neither answer can be taken back from here, and `-Undo` leaves them out. To stop an approved agent, block it or restrict who can use it. The tool shows each request before it asks once, `-WhatIf` changes nothing, and each answer is logged.
+- **Look before you approve.** The API does not return the permissions and data an agent asks for. Open the request in the admin center to see them.
+- **Templates are read-only.** The tool lists templates and the policies in them. It cannot create or change one, or show which template an agent has, because no public API does.
+- **Requirements.** `CopilotPackages.Read.All` to list, `CopilotPackages.ReadWrite.All` to answer.
 
 ### Ownership
 
@@ -404,11 +468,12 @@ In the console, **Agents > Shadow AI** shows the same view: a grid of tools, wit
 
 | Source | What it adds |
 | --- | --- |
-| Defender's local agent discovery (`AgentsInfo`, platform `LocalAgents`) | The agent, its vendor and version, the account it runs under, whether its host process is trusted, whether it approves its own actions, and its MCP servers. Needs Defender for Endpoint Plan 2. |
+| Defender's local agent discovery (`AgentsInfo`, platform `LocalAgents`) | The agent, its vendor and version, the account it runs under, whether its host process is trusted, whether it approves its own actions, and every MCP server it was set up with in the period. Needs Defender for Endpoint Plan 2. |
 | Process telemetry | Which tools ran, when, started by what, from where, and with which flags. Also finds tools Defender's discovery does not list, such as LM Studio, GPT4All or a local MCP server started with `npx`. |
 | Network telemetry | The services each tool connected to, and every port it listens on, including whether it is reachable from other machines. |
 | Software inventory and vulnerabilities | The installed version, and its known vulnerabilities. |
 | File telemetry | Model files and MCP configuration files written to disk. |
+| File telemetry in the folders where AI tools keep skills and plugins | The skills and plugins on the device, shown for the tools that read that folder. See [what this can and cannot show](#skills-and-plugins-of-local-agents). |
 | Alerts and device details | Alerts on the device, and the device's exposure level and asset value. |
 
 **Risk.** Each tool gets the highest level of the rules it triggers, and every reason is shown.
@@ -432,7 +497,7 @@ Things to know:
 - **Prompts and credentials are hidden.** Command lines are shown with the text after `-p`, `--prompt` or `--message`, API keys, bearer tokens and `sk-` keys replaced.
 - **Alerts name the device, not the process.** An alert is counted against a tool only when it fired within 15 minutes of that tool running, so the match is by timing. Other alerts on the device are listed in the evidence without affecting the level.
 - **Defender keeps about 30 days** of endpoint telemetry. The software inventory and Defender's discovery record are current.
-- **The portal's own risk level needs a different licence.** Microsoft 365 E7, or Agent 365 with Defender for Endpoint Plan 2, adds a risk level, risk indicators and recommendations in the Defender portal's AI agent inventory. The risk level is not available through Advanced Hunting, so this tool computes its own from the rules above. `-RiskIndicators` lists the indicators the exposure graph holds; in the tenant this was built against it held none of the local-agent ones.
+- **The portal's own risk level needs a different licence.** Microsoft 365 E7, or Agent 365 with Defender for Endpoint Plan 2, adds a risk level, risk indicators and recommendations in the Defender portal's AI agent inventory. The level on this page is not that one: the tool computes its own from the rules above, so it needs no such licence and also covers tools Defender does not list. `-RiskIndicators` shows the levels and indicators Defender holds; in the tenant this was built against it held none for a local agent.
 - **Removed agents are left out.** An agent Defender marks as deleted or uninstalled is not listed. An older version of an agent that was reinstalled is counted once.
 
 
@@ -475,12 +540,14 @@ In the console, select a tool on the Shadow AI page and press **Block on this de
 .\Agent365-Bulk-Actions.ps1 -ConfirmCompromised "Contoso HR Agent" -RevokeSessions   # and end the sessions of its user accounts
 .\Agent365-Bulk-Actions.ps1 -Undo .\compromised.csv                               # dismiss the flag again
 .\Agent365-Bulk-Actions.ps1 -DismissRisk "Contoso HR Agent"                       # dismiss an active risk, with or without a log
+.\Agent365-Bulk-Actions.ps1 -DismissRisk "Contoso HR Agent" -ConfirmSafe          # the risk was a false alarm: confirm the agent as safe
 ```
 
 - **What it does.** It marks the agent's Entra identity as compromised in Microsoft Entra ID Protection. Entra sets the risk level to High and records an admin-confirmed detection. A Conditional Access policy that blocks high agent risk then blocks the agent; without such a policy the flag alone blocks nothing. To stop the package as well, block it (`-Block`, or **Block selected** in the console).
 - **Preview.** The tool shows each agent's current Entra risk (not flagged, at risk, dismissed, confirmed compromised) before it asks once. An identity that is already confirmed is skipped. An agent with no Entra agent identity is left out with a warning.
 - **Entra applies it with a delay.** Entra accepts the request at once and shows the new state a minute or two later. The tool reads it back for up to `-WaitSeconds` (default 240; 0 does not wait). An agent that has not shown the state by then is logged as accepted but not verified (`Verified` is `False`), and the console does not wait at all. Check the Risky agents report in Microsoft Entra, or run the command again, to see it.
 - **Undo dismisses the risk.** Entra has no call that returns an agent to the state before, so `-Undo` and **Undo last run** dismiss the risk: the agent ends up *dismissed*, and the admin-confirmed detection stays in Entra's detection history (kept for 90 days). If Entra had already flagged the agent before you confirmed it, dismissing clears that earlier risk too, and the tool warns about it. A confirmation Entra had not shown yet when the log was written may still appear after an undo; dismiss it again then. To clear a flag without a log, use `-DismissRisk` or, in the console, **Entra risk > Clear the compromised flag...**; dismissing cannot itself be undone.
+- **Dismiss or confirm safe.** Both end the risk. Dismissing says the risk no longer matters, for example after you fixed the agent. `-ConfirmSafe`, or **Entra risk > Confirm as safe...**, tells Entra that the detection was wrong, so use it only after you checked the agent.
 - **Requirements.** The Security Administrator role and the `IdentityRiskyAgent.ReadWrite.All` permission. The call is beta only.
 
 ### Check Conditional Access for agents
@@ -525,14 +592,14 @@ The kind of agent, read from its catalog entry, changes where a policy on agents
 | **Not covered** | Nothing enforced blocks it at High risk. |
 
 - **Counting.** The catalog can list one agent twice, for example a shared and a published entry, so agents are counted by identity. A way of signing in that the agent did not use in 30 days shows its verdict followed by *not seen*.
-- **Blocked now (as itself)** comes from What If at the agent's real risk level, on every resource it uses, and is about the agent acting as itself only. For Copilot Studio it reads *Yes, in Teams only*. Agent risk comes from Entra's own detections or from confirming the agent compromised; Defender alerts do not change it. See [Respond to a compromised agent](#respond-to-a-compromised-agent).
+- **Blocked now (as itself)** comes from What If at the agent's real risk level, on every resource it uses, and is about the agent acting as itself only. For Copilot Studio it reads *Yes, in Teams only*. Agent risk comes from Entra's own detections, from Microsoft Defender, or from confirming the agent compromised. A Defender alert raises the runtime part of the risk; exposure and blast radius alone do not take an agent above Medium, so a policy at High acts on alerts and confirmations. See [Respond to a compromised agent](#respond-to-a-compromised-agent).
 - **Tokens after it was flagged.** The check counts tokens an agent received after Entra's risk record last changed. Some are expected: the policy was off, did not cover the resource, or the change had not taken effect yet.
 - **Across the tenant.** Findings cover security defaults (which switch Conditional Access off), agents at High risk that nothing blocks, policies that can never work, agent users and agent-assisted flows that nothing covers, a missing user-risk policy for all users, what the Copilot Studio and Foundry agents leave open, the catalog entries without an agent identity by kind, and, with `AuditLog.Read.All`, how often policies changed and who changed them. A policy that is on now may not stay on.
 - **What no check can promise.** A new or removed policy can take more than 15 minutes to reach every sign-in, with mixed results meanwhile (see the measurements below), and tokens already issued last until they expire. Have a High risk block on before you need it. Conditional Access never applies to API keys, to the token exchange step, or to a blueprint creating identities. Catalog entries without an agent identity are counted by kind in the findings. An agent that has not signed in has no evidence, whatever its verdict says.
 - **Limits of What If.** It evaluates an agent identity at a risk level. It has no input for agent session risk or for the agent behind a user's token, and it does not yet tell agent users apart, so those two flows are judged from the policy settings and from real sign-ins.
 - **MCP blocks are not protection.** A policy that names specific resources, such as one made by `-BlockMcp`, blocks the agent there only, so it is listed but not counted as protection at High risk.
 - **Requirements.** `Policy.Read.All`, `IdentityRiskyAgent.Read.All` (or the ReadWrite permission), `Application.Read.All`, `ThreatHunting.Read.All` and `User.Read.All`, and optionally `AuditLog.Read.All`. What it cannot read it names, and the verdicts fall back on the rest. The policy and What If calls are beta. `-OutFile` writes each agent with its type, its verdict, a verdict per way of signing in, the tokens after it was flagged, the verdict from the settings alone and the policies that apply.
-- **Prove it live.** `tools/Test-ConditionalAccessLive.ps1` creates a throwaway agent, requests real tokens every way an agent can sign in, applies policies aimed only at it, and removes everything. It writes to the tenant, needs an administrator and takes over an hour, so read its help first.
+- **Prove it live.** `tools/Test-ConditionalAccessLive.ps1` creates a throwaway agent, requests real tokens every way an agent can sign in, applies policies aimed only at it, and removes everything. It writes to the tenant you name with `-TenantId`, asks before it creates anything, needs an administrator and takes over an hour, so read its help first. Its cleanup removes what the run made; anything else carrying the test's name is listed and removed only if you confirm.
 
     One run in the tenant this was built against, trying every 20 seconds for 15 minutes per round. Your timings may differ.
 
@@ -607,7 +674,7 @@ Read-only. It shows which Purview policies **fired** on which agents. It is evid
 .\Agent365-Bulk-Actions.ps1 -UnblockMcp "Mail" -ForAgent "Contoso HR Agent"
 ```
 
-Agent 365's Tools registry (**Agents > Tools** in the Microsoft 365 admin center) and its Block switch act on every agent at once and have no public API. `-McpAccess` answers the same questions per agent from three sources the tool can read, `-BlockMcp` blocks one server for chosen agents with Conditional Access, and with `-Via Permission` it removes, grants or allows only chosen servers in the agents' Entra permissions instead (see [Manage MCP permissions](#manage-mcp-permissions)).
+Agent 365's Tools registry (**Agents > Tools** in the Microsoft 365 admin center) and its Block switch act on every agent at once. [`-CatalogTools`](#plugins-skills-and-mcp-servers-in-the-catalog) lists its packages, but no public API blocks an MCP server there. `-McpAccess` answers the same questions per agent from three sources the tool can read, `-BlockMcp` blocks one server for chosen agents with Conditional Access, and with `-Via Permission` it removes, grants or allows only chosen servers in the agents' Entra permissions instead (see [Manage MCP permissions](#manage-mcp-permissions)).
 
 | Column | What it shows | Where it comes from |
 | --- | --- | --- |
@@ -671,6 +738,63 @@ The tool asks for the permission a change needs only once you have confirmed it,
 - **Log and undo.** Each changed scope is one log record, `revokemcpscope` or `grantmcpscope`, with the grant, its client and resource, the consent type and user, the scope, and the grant's scopes before and after. `-Undo` and **Undo last run** add a removed scope back, creating a deleted grant again with the same consent type, user and scopes, and remove an added one, deleting the grant once nothing else is in it. A change of what a blueprint passes on is logged as `revokemcpinherit` or `grantmcpinherit`, with the blueprint's app and object ids, the resource, the scope, and the inheritance before and after (`PatternBefore`, `PatternAfter`, as compact JSON); undo puts back exactly what was there, and only while the blueprint still passes on what the run left. A Conditional Access fallback is logged and undone as an MCP block.
 - **Requirements.** By lever, as in the table above. `-ReportOnly` applies only to the Conditional Access fallback.
 - **In the console**, on **Agents > Tools**, **Remove permission...** works on the selected rows and **Set servers...** on the agent of the highlighted row. Set servers lists every known MCP server, ticked where the agent holds a permission, with whether the agent sets it up and its calls in 30 days; tick to grant, untick to remove. One confirmation lists each change with its lever, with a check box for a shared blueprint and one to change the blueprint's grant instead of what it passes on, and the console asks for the permission the changes need only after you confirm. The page then reads its data again.
+
+### Plugins, skills and MCP servers in the catalog
+
+Besides agents, the catalog holds plugins (packages of skills and MCP servers), skills and MCP servers. `-CatalogTools` lists them and says for each one whether it is blocked, whether it holds an agent, and where it can be blocked.
+
+```powershell
+.\Agent365-Bulk-Actions.ps1 -CatalogTools                                    # every plugin, skill and MCP server package
+.\Agent365-Bulk-Actions.ps1 -CatalogTools -ToolKind Plugin -OutFile .\plugins.csv
+.\Agent365-Bulk-Actions.ps1 -CatalogTools -ToolKind Skill -OnDevices         # also the skills found on devices
+.\Agent365-Bulk-Actions.ps1 -CatalogTools -ToolKind McpServer -OnDevices     # also the MCP servers of local agents, and which are in the registry
+.\Agent365-Bulk-Actions.ps1 -Block "Contoso Sales Plugin" -WhatIf            # a package that holds a Copilot agent
+```
+
+In the console, **Agents > Plugins and skills** shows the same list with filters by kind and status. Its details pane shows the skills and MCP servers the highlighted package holds, with the descriptions their publisher gave them.
+
+**What can be blocked, and where.**
+
+| Package | Block |
+| --- | --- |
+| Holds a Copilot agent (declarative or custom engine), with or without skills and MCP servers | `-Block` or **Block...** on the page. It covers the whole package: the agent and its skills. `-Undo` reverses it. |
+| Plugin or skill without a Copilot agent, even if it holds a bot | **Agents > Tools** in the Microsoft 365 admin center |
+| MCP server | **Agents > Tools** in the Microsoft 365 admin center for everyone, or [`-BlockMcp`](#mcp-access-and-per-agent-mcp-blocks) for chosen agents |
+| Skill, plugin or MCP server on a device | Not on its own. [Block the tool](#endpoint-ai-local-agents-and-shadow-ai) that uses it on that device, or block a remote server's address on your network. |
+
+This is a limit of the API, not of your permissions: it answers a block of any other package with *This action is only supported for Copilot agents*, and it refuses to restrict who can use one in the same way. One skill inside a package cannot be blocked on its own anywhere. A block of a plugin leaves the MCP servers it uses available to other packages.
+
+#### Skills and plugins of local agents
+
+`-OnDevices`, the **Plugins and skills** page and the details on **Shadow AI** also list skills and plugins of local agents such as Claude Code, GitHub Copilot CLI, Codex CLI, Gemini CLI and Cursor. Defender has no inventory of them, so the tool reads two traces:
+
+- **Files written to a skill or plugin folder**, such as `.claude/skills`, `.agents/skills` or `.copilot/installed-plugins`, in a user's profile or in a project. Copies of a marketplace that a tool downloads to show what could be installed are left out.
+- **The plugin a local MCP server came with**, from the path of its configuration file in Defender's agent record.
+
+Treat the list as a lower bound:
+
+- Defender records the script files of a skill, not its `SKILL.md`. A skill made of text only does not show.
+- Only files written in the period show (30 days at most). A skill installed earlier and not changed since does not.
+- A listed skill or plugin was on the device. Nothing records whether the tool used it, or whether it was removed since.
+
+#### MCP servers of local agents
+
+The same places list the MCP servers that local agents are set up with, from Defender's records of each agent. Each row shows the agent, the device, the address or the command that starts the server, when it was last seen, and whether it is in the registry. Pick **Servers not in registry** in the console for the ones nobody approved.
+
+| Status | Meaning |
+| --- | --- |
+| On a device | The server is in Defender's latest record of the agent. |
+| Seen earlier | An earlier record in the period has it, the latest one does not. |
+| Agent removed | Defender reports the agent as removed from the device. |
+
+| In the registry | Meaning |
+| --- | --- |
+| Yes | A registry package has the same address. **Yes, blocked** when that package is blocked. |
+| Not found | No package named like the server or its site has this address. A package with an unrelated name can be missed. When the registry has the same name at another address, the details say so: check that the server is the one you expect. |
+| No | The server is started on the device by a command. The registry holds servers reached by an address. |
+| Not checked | A package with a similar name could not be read. |
+
+A block in the registry covers agents that go through Agent 365. It does not stop a local agent that connects to the address directly. Defender reads the MCP configuration on Windows and macOS only with antivirus in active mode and real-time protection on. A server seen only as a running process is on **Shadow AI**, not here.
 
 ### Revoke an agent's sessions
 
@@ -741,36 +865,40 @@ The report lists agents that are new or removed, newly blocked or unblocked, and
 pwsh -STA -File .\Agent365-Bulk-Actions.ps1 -Gui
 ```
 
-A Windows desktop app over the same catalog, laid out like the Agent 365 portal: navigation on the left and one page at a time on the right. It opens on **All agents** with no filter applied. The top bar shows the signed-in account, which agents the other pages cover, and **Refresh catalog**.
+A Windows desktop app over the same catalog, laid out like the Agent 365 portal: navigation on the left and one page at a time on the right. It opens on **All agents** with no filter applied. The top bar shows the signed-in account and tenant, which agents the other pages cover, **Refresh catalog**, and a button for light or dark mode. Every page follows the same layout: a title and what the page is for, a summary of what it found, a toolbar, the table, and the details of the highlighted row underneath.
 
 | Page | What it shows | What you can do there |
 | --- | --- | --- |
-| Home | Catalog counts (total, blocked, shared agents without an owner, agents with an Entra identity) and, once their pages have been opened, the security findings: Defender alerts in 30 days, agents not protected by Conditional Access, unused MCP permissions and users without a license | Select a card to open the page behind it, already filtered |
-| Agents > All agents | The registry: every agent, with count cards, search, filters and a funnel on every column | Everything in the action bar under the table (below) |
+| Home | Catalog counts (total, blocked, shared agents without an owner, agents with an Entra identity, requests waiting) and, once their pages have been opened, the security findings: Defender alerts in 30 days, agents at Medium or High risk, agents not protected by Conditional Access, unused MCP permissions and users without a license | Select a card to open the page behind it, already filtered |
+| Agents > All agents | The registry: every agent, with counts, search, filters and a funnel on every column | Everything in the command bar above the table (below) |
+| Agents > Requests | The agents waiting for an administrator: what is asked, by whom and since when | **Approve...** with a policy template and an audience, **Reject...**, **Open admin center** |
 | Agents > Shadow AI | Local AI agents and shadow AI on Defender-onboarded devices, with the evidence for the selected one | **Block on this device...** and **Remove block** for the selected tool |
 | Agents > Tools | Which MCP servers each agent may reach, sets up and calls | **Block...**, **Block in report-only...**, **Remove block** and **Remove permission...** for the selected rows; **Set servers...** for the highlighted agent; revoke sessions after a block |
+| Agents > Plugins and skills | Every plugin, skill and MCP server package in the catalog with what it holds, and those of local agents on devices, with which of their MCP servers are in the registry | **Block...** and **Unblock...** for packages that hold a Copilot agent; **Show on Tools** or **Show on Shadow AI** for the rest, and **Open admin center** |
 | Users | Who used which agent in the last 7, 14 or 30 days, and whether each user has an Agent 365 or E7 license | Filter to users without a license, search, export |
 | Security > Alerts | Defender XDR alerts that concern agents, with severity, category and source | **Respond** on the agent an alert names; **Open in Defender** |
-| Security > Hunting | 18 built-in Advanced Hunting queries from the Agent365-Hunting library, grouped by area | Run one, change it first if you like, export the results, or copy it and open Advanced hunting in Defender |
+| Security > Hunting | 20 built-in Advanced Hunting queries from the Agent365-Hunting library, grouped by area | Run one, change it first if you like, export the results, or copy it and open Advanced hunting in Defender |
 | Security > Purview audit | AI activity per agent from the Purview audit log, and the events of the selected agent | Search the last 1, 7, 14 or 30 days, show risky events only, export |
 | Security > Policy hits | DLP rule matches and DLP or Insider Risk alerts on agents | Open the Alerts page, export |
 | Security > Conditional Access | Whether a Conditional Access policy blocks each agent at High agent risk, and the policies behind it | **Refresh** |
 
 **Which agents a page covers.** Tick agents on All agents and the other pages cover only those; with nothing ticked they cover every agent, and the top bar says which. A page reads its data the first time it opens. Tools, Users, Alerts, Purview audit and Policy hits read it for every agent, so a change of ticked agents only filters what they hold; Conditional Access reads again. A page's **Refresh** button reads it again on demand. **Refresh catalog** reads the catalog again, and each page then reads its data again when you next open it.
 
-**All agents.** The action bar under the table has two rows: selection, **Details...**, **AI activity...**, **Export** and **Undo last run** on top; **Apply suggested**, **Restrict access...**, **Assign owner...**, **Entra risk**, **Verify identity state**, **Unblock selected** and **Block selected** below.
+**Light and dark mode.** The button beside **Refresh catalog** offers **Light**, **Dark** and **Use Windows setting**, which is how the console starts and follows the Windows app mode. A choice applies at once: nothing is read again, and ticked agents, filters and **Undo last run** stay as they are. It is kept for the next time in `%LOCALAPPDATA%\Agent365-Bulk-Actions\settings.json`. Small message boxes and file dialogs come from Windows and keep its look.
+
+**All agents.** The filters sit in a panel above the table, each list under its own label. The command bar at the top of the table groups the actions: **Details...** and **AI activity...** to read; **Restrict access...**, **Assign owner...**, **Apply suggested** and **Entra risk** to govern; **Unblock selected** and **Block selected**; and **Export** and **Undo last run** on the right. Under the table are the selection count, **Select visible**, **Clear selection** and **Verify identity state**.
 
 | To do this | Use |
 | --- | --- |
-| Find agents | Search by name, publisher, platform or id, and by risk indicator or Entra detection once those columns are loaded. Filter All, Active or Blocked, and optionally Copilot agents only. **Reset filters** clears everything. Hover a cell that is cut off to read all of it. |
-| Filter by analysis | *Stale*, *Risk* (from alerts, detections or both), *Indicators* (Defender's risk indicators and Entra's risk detections), *Ownership*, *Blocked*, *Tools*, *Permissions* and *Access* dropdowns. Each defaults to **None**. The matching columns fill in. *Match All* needs every active Stale, Risk and Indicators filter; *Any* accepts any one of them. Stale, Risk and Blocked reuse their Defender query for ten minutes, so another threshold shows at once; **Refresh catalog** reads it again. |
+| Find agents | Search by name, publisher, platform or id, and by tag, risk indicator or Entra detection once those columns are loaded. Filter All, Active or Blocked, and optionally Copilot agents only. **Reset filters** clears everything. Hover a cell that is cut off to read all of it. |
+| Filter by analysis | *Stale*, *Risk* (from alerts, detections or both), *Risk level* (Defender's risk level and indicators, and Entra's risk detections), *Ownership*, *Blocked*, *Tools*, *Permissions* and *Access* dropdowns. Each defaults to **No filter**. The matching columns fill in. *Match All* needs every active Stale, Risk and Risk level filter; *Any* accepts any one of them. Stale, Risk and Blocked reuse their Defender query for ten minutes, so another threshold shows at once; **Refresh catalog** reads it again. |
 | Filter any column | Every column header has a small funnel beside its name. It opens a box with a text search (matches part of a value, in any case) and the values the column holds, with how many agents have each; tick some to show only those. Text and ticked values work together. A filtered column's funnel turns blue and filled, the filters of different columns add up, and they combine with the filters above. **Reset filters** clears them all, and a filter ends when its column leaves the screen. Click the column name, not the funnel, to sort. |
-| Block or unblock | Tick rows (or **Select visible**), then **Block selected** or **Unblock selected**. A confirmation lists the agents with their active users and last use. **Verify identity state** adds a check that the Entra identity ends up disabled (or enabled again after an unblock). |
+| Block or unblock | Tick rows (or **Select visible**), then **Block selected** or **Unblock selected**. A confirmation lists the agents with their active users and last use. **Verify identity state** adds a check that the Entra identity ends up disabled (or enabled again after an unblock). **Email the owners and sponsors** shows who would be told and takes a reason. |
 | Fix ownership | *Ownership > Needs an owner* lists shared agents with no usable owner and a suggestion; tick the rows and press **Apply suggested** (enabled once a ticked row has a suggestion). **Assign owner...** opens a searchable Entra directory picker. |
 | Add accountability | *Ownership > Missing an Entra sponsor* (or *sponsor or owner*) lists identities with a gap; **Apply suggested** adds the proposed person after a confirmation. |
 | Restrict access | Tick rows and press **Restrict access...** to choose nobody, the owner only, named users and groups (searchable picker, Users or Groups) or everyone. Tick **Also apply this choice to deployment** to make who the agent is installed for follow the same choice (nobody, the same users and groups, or everyone); there is no separate deployment list. The *Access* filter lists agents open to everyone, restricted or closed. |
-| Inspect an agent | **Details...** (or double-click a row): Overview, Sharing, Tools and MCP, Data, Permissions, Identity, Usage, Risk and AI activity tabs, with **Export JSON**. **AI activity...** opens it on that tab. The **Tools and sharing columns** checkbox adds tool count, MCP servers, shared-with count and channels. The **Risk indicator columns** checkbox adds Defender's risk indicators and Entra's risk detections. |
-| Entra risk | Tick agents and open **Entra risk**: **Confirm as compromised...** sets the risk level of their Entra identities to High, and **Clear the compromised flag...** dismisses the risk again. The console does not wait for Entra to show the new state, which takes a few minutes. **Check Conditional Access...** opens the Conditional Access page for the ticked agents. **Revoke sessions...** ends the sessions of the ticked agents' user accounts, so a block applies at once. |
+| Inspect an agent | **Details...** (or double-click a row): Overview, Sharing, Tools and skills, Data, Permissions, Identity, Usage, Risk and AI activity tabs, with **Export JSON**. **AI activity...** opens it on that tab. On Tools and skills, **Read tools called** adds the tools the agent called in 30 days (up to half a minute the first time, then kept for ten minutes). The **Tools and sharing columns** checkbox adds tool count, MCP servers, what the package holds, tags, shared-with count and channels. The **Risk columns** checkbox adds Defender's risk level, its parts and indicators, and Entra's risk detections. |
+| Entra risk | Tick agents and open **Entra risk**: **Confirm as compromised...** sets the risk level of their Entra identities to High, and **Clear the compromised flag...** dismisses the risk again. **Confirm as safe...** tells Entra the risk was a false alarm. The console does not wait for Entra to show the new state, which takes a few minutes. **Check Conditional Access...** opens the Conditional Access page for the ticked agents. **Revoke sessions...** ends the sessions of the ticked agents' user accounts, so a block applies at once. |
 | Undo | **Undo last run** reverses the previous block, unblock, access change, sponsor addition, compromised flag (it dismisses the risk), MCP block change or MCP permission change, including one made on the Tools page or from an alert. |
 | Export | **Export** saves the grid as CSV or JSON. |
 
@@ -791,7 +919,12 @@ Use one primary mode per run. Options marked "with ..." only apply to that mode.
 | Parameter | Values | What it does |
 | --- | --- | --- |
 | `-List` | switch | List catalog packages. |
-| `-RiskIndicators` | switch | List Defender's posture risk indicators per agent. Works with `-OutFile`. |
+| `-RiskIndicators` | switch | List Defender's risk level and posture risk indicators per agent. Works with `-OutFile`. |
+| `-PendingRequests` | switch | List the agents waiting for an administrator. Works with `-OutFile`. Read-only. |
+| `-ApproveRequest` | names and/or ids | Approve the pending requests of these agents, with the policy template in `-Template` and the audience in `-AvailableTo` (both required, except for a request for access). |
+| `-RejectRequest` | names and/or ids | Reject the pending requests to publish or update these agents. |
+| `-PolicyTemplates` | switch | List the policy templates of the tenant, or with `-Template` the policies in one. Works with `-OutFile`. Read-only. |
+| `-CatalogTools` | switch | List the plugins, skills and MCP servers in the catalog, and which can be blocked. Works with `-OutFile`. Read-only. |
 | `-Block` | names and/or ids | Block packages by display name or `P_`/`T_` id. |
 | `-Unblock` | names and/or ids | Unblock packages. |
 | `-Select` | switch | Pick agents from a grid or numbered menu, then apply `-Action`. |
@@ -838,6 +971,9 @@ Use one primary mode per run. Options marked "with ..." only apply to that mode.
 | `-ClientId` | all | GUID | Sign in with your own app registration instead of the shared Graph PowerShell app; needs `-TenantId`. See [Use your own app registration](#use-your-own-app-registration). |
 | `-DeviceCode` | all | switch | Sign in with a device code from the start, instead of a sign-in window. Without it the window comes first and the tool falls back to a code only where it cannot be shown. A code works for about two minutes; the tool asks for a new one up to three times. A session made with a code is reused with a code, which the tool does by itself. |
 | `-DisableIdentity` | block, unblock | switch | Verify the Entra identity is disabled (enabled after unblock); force it only if the platform did not. |
+| `-Notify` | block, unblock, select, FromCsv, stale, risky, policy, undo | switch | Email the owners and sponsors of the agents that were blocked or unblocked. |
+| `-NotifyReason` | `-Notify` | text, up to 500 characters | Why, as it should read in the email. |
+| `-NotifyContact` | `-Notify` | text or an email address | Who to contact with questions. An address also receives the replies. Default: replies come to you. |
 | `-Impact` | block, unblock, stale, risky | switch | Show active users, sessions and last use before acting. |
 | `-StaleDays` | `-Stale` | 1 to 3650 | Age threshold in days. |
 | `-By` | `-Stale` | `activity` (default), `modified` | Telemetry or manifest age. |
@@ -851,8 +987,11 @@ Use one primary mode per run. Options marked "with ..." only apply to that mode.
 | `-AsOwner` | `-AddSponsor` | switch | Add as owner instead of sponsor. |
 | `-IncludeOwners` | `-Accountability` | switch | Also look for identities with no owner. |
 | `-WaitSeconds` | `-ConfirmCompromised`, `-DismissRisk` | integer 0 to 900, default 240 | How long to wait for Entra to show the new state. 0 does not wait. |
-| `-AvailableTo` | `-Restrict` | `None` (default), `Some`, `All` | Nobody, named users and groups (or the owner), or everyone. |
-| `-AllowUsers`, `-AllowGroups` | `-Restrict` | UPNs or ids; names or ids | Who the agents stay available to (with `-AvailableTo Some`). |
+| `-ConfirmSafe` | `-DismissRisk` | switch | Confirm the agents as safe instead of dismissing the risk. |
+| `-Template` | `-ApproveRequest`, `-PolicyTemplates` | name or id | The policy template to apply, or to show. |
+| `-Comment` | `-ApproveRequest`, `-RejectRequest` | text, 500 characters at most | A note for the requester. |
+| `-AvailableTo` | `-Restrict`, `-ApproveRequest` | `None` (default with `-Restrict`), `Some`, `All` | Nobody, named users and groups (or the owner), or everyone. |
+| `-AllowUsers`, `-AllowGroups` | `-Restrict`, `-ApproveRequest` | UPNs or ids; names or ids | Who the agents stay available to (with `-AvailableTo Some`). |
 | `-OwnerOnly` | `-Restrict` | switch | Keep each agent available to its own owner (with `-AvailableTo Some`). |
 | `-IncludeDeployment` | `-Restrict` | switch | Also change who the agent is deployed to. |
 | `-AllAgents` | `-CheckConditionalAccess` | switch | Check every agent in the catalog instead of the risky ones. Not with `-ForAgent`. |
@@ -863,6 +1002,8 @@ Use one primary mode per run. Options marked "with ..." only apply to that mode.
 | `-IncludeUnattributed` | `-AgentPolicyHits` | switch | Also list the hits that name only a person, so no agent can be named. |
 | `-McpDays` | `-McpAccess` | 7, 14 or 30, default 30 | The period for calls and for "not used". |
 | `-Unused` | `-McpAccess` | switch | Only permissions with no call in the period. |
+| `-ToolKind` | `-CatalogTools` | `All`, `Plugin`, `Skill` or `McpServer`, default `All` | List only this kind. |
+| `-OnDevices` | `-CatalogTools` | switch | Also list the skills, plugins and MCP servers of local agents on devices onboarded to Defender for Endpoint, and which of the servers are in the registry. |
 | `-RevokeSessions` | `-Block`, `-BlockMcp`, `-ConfirmCompromised` | switch | Straight after the change, end the sessions of the changed agents' user accounts so it applies at once. Logged beside `-OutFile` as `name-revoke.csv`. |
 | `-ReportOnly` | `-BlockMcp` | switch | Block in report-only mode: nothing is blocked, and Entra's sign-in logs record what would have been. With `-Via Permission` it applies only to the Conditional Access fallback. |
 | `-Via` | `-BlockMcp`, `-UnblockMcp` | `ConditionalAccess` (default), `Permission` | `ConditionalAccess` blocks with a Conditional Access policy. `Permission` removes (`-BlockMcp`) or grants (`-UnblockMcp`) the Entra permission itself, through the narrowest lever that reaches each agent. See [Manage MCP permissions](#manage-mcp-permissions). |
@@ -872,7 +1013,7 @@ Use one primary mode per run. Options marked "with ..." only apply to that mode.
 | `-FromBlueprintGrant` | `-BlockMcp -Via Permission` | switch | Take a permission out of the blueprint's own grant instead of stopping the blueprint passing it on. Needs the Cloud Application Administrator or Application Administrator role rather than Agent ID Administrator. |
 | `-AiDays` | `-AiActivity` | 1 to 180, default 30 | How far back to search. |
 | `-RiskyOnly` | `-AiActivity`, `-EndpointAi` | switch | Only events with a risk signal, or only tools rated High or Medium. |
-| `-EndpointDays` | `-EndpointAi`, `-BlockLocalAgent` | 1 to 30, default 30 | Days of endpoint telemetry to read. |
+| `-EndpointDays` | `-EndpointAi`, `-BlockLocalAgent`, `-CatalogTools -OnDevices` | 1 to 30, default 30 | Days of endpoint telemetry to read. |
 | `-ForDevice` | `-EndpointAi`, `-BlockLocalAgent`, `-UnblockLocalAgent` | device names (wildcards allowed) | Show the full evidence for the tools on these devices, or the devices to block or unblock on. |
 | `-Sanctioned` | `-EndpointAi` | tool or vendor names | Names you have approved (substring match). Others show as Unsanctioned. |
 | `-MinDaysBlocked` | `-DeleteCandidates` | integer, default 30 | Minimum days blocked. |
@@ -880,19 +1021,20 @@ Use one primary mode per run. Options marked "with ..." only apply to that mode.
 | `-IncludeUnknown` | `-DeleteCandidates` | switch | Also list agents whose block date is unknown. |
 | `-Apply` | `-Policy` | switch | Run the plan. |
 | `-CompareTo` | `-Snapshot` | path | List changes since an earlier snapshot. |
-| `-Deep` | `-Inventory` | switch | Add usage and availability per agent (one call each). |
+| `-Deep` | `-Inventory` | switch | Add usage, availability, the skills and MCP servers in the package (one call per agent) and the tools called. |
 | `-WithPermissions` | `-Inventory` | switch | Add the Entra permissions of each identity. |
 
 ## Limitations
 
 - **Agent users counts what the audit trail can attribute.** An interaction appears only when Defender ties it to a user and the event carries an id that maps to a catalog agent. Agents that emit no user-attributed events, and events with no agent id, are not counted. Retention is about 30 days.
 - **Policy hits are evidence, not configuration.** `-AgentPolicyHits` shows what fired. A hit is tied to an agent only through the application id it names or an agent user account; a hit that names only a person stays unattributed, which can be most of them (117 of 121 in the tenant this was built against). Insider Risk alerts and Communication Compliance depend on the policies you have created, and Communication Compliance has no source at all.
+- **The tools of an agent are a lower bound.** Declared tools, package contents and calls each miss some, and Defender declares tools for few platforms. See [Find and inspect agents](#find-and-inspect-agents). A single skill or a single tool cannot be blocked from here, only the package, the MCP server or the agent.
 - **MCP access shows what Entra and Defender can see.** Registry status, tool switches and calls older than about 30 days are not shown. A Copilot Studio agent's MCP servers come through Power Platform connectors and carry no Entra permission, so they show as set up and called, never as granted.
 - **An agent identity's own tokens cannot be revoked.** `-RevokeSessions` ends the sessions of agent user accounts only, and only Exchange, SharePoint, Teams and Microsoft Graph refuse tokens already issued; elsewhere a token lasts until it expires, about an hour.
 - **E7 is recognised by name or by its Agent 365 plan.** The Learn licensing reference lists no E7 SKU yet, so a user counts as E7-licensed when a SKU name contains E7, and as Agent 365-licensed when a SKU carries the `AGENT_365` plan.
-- **Beta APIs.** Block, unblock, reassign, the Entra agent-identity calls, the Entra agent-risk calls, and the Conditional Access policy calls target `/beta` and can change without notice. Listing, details, the availability scope and the Defender custom detection rules used to block a local AI agent use `v1.0`.
+- **Beta APIs.** Block, unblock, reassign, the Entra agent-identity calls, the Entra agent-risk calls, the policy templates, and the Conditional Access policy calls target `/beta` and can change without notice. Listing, details, the availability scope and the Defender custom detection rules used to block a local AI agent use `v1.0`.
 - **Reassigning Copilot Studio agents can fail at the service.** The package reassign call can answer HTTP 424 with "An error occurred while reassigning the agent" or "The agent could not be reassigned in Power Platform". It was observed for every Copilot Studio agent in one tenant, including agents with a valid owner and a reassignment to the current owner, and the Microsoft 365 admin center's Assign new owner failed the same way, so the cause is on the service side. For a support case use the `request-id` and `client-request-id` from the response. Setting the owner in Copilot Studio, or adding a sponsor or owner on the Entra identity, are the alternatives.
-- **No delete and no clear.** The catalog API cannot delete an agent or clear an owner. The Agent 365 Tools registry (its list of MCP servers, its Block and its tool switches) has no public API either: `-McpAccess` reads permissions, set-up servers and calls instead, and `-BlockMcp` blocks per agent with Conditional Access or, with `-Via Permission`, removes the agent's permission.
+- **No delete and no clear.** The catalog API cannot delete an agent or clear an owner. The Agent 365 Tools registry can be listed (`-CatalogTools`), but its Block and its tool switches have no public API: the catalog API blocks only packages that hold a Copilot agent. For an MCP server, `-McpAccess` reads permissions, set-up servers and calls, and `-BlockMcp` blocks per agent with Conditional Access or, with `-Via Permission`, removes the agent's permission.
 - **Write calls are delegated-only.** Block, unblock, reassign, restrict and sponsor changes need a signed-in administrator and have no app-only option. A scheduled task can reuse a saved administrator sign-in (create it with `-SignIn`, as the account that runs the task) until it expires; the run then fails with a message to run `-SignIn` again.
 - **Entra applies risk changes with a delay.** Confirming an agent as compromised, or dismissing its risk, shows up a minute or two after Entra accepts it. See [Respond to a compromised agent](#respond-to-a-compromised-agent).
 - **Retention.** Advanced Hunting keeps about 30 days. The Purview audit log keeps what your licence allows (180 days or one year).
@@ -902,7 +1044,7 @@ Use one primary mode per run. Options marked "with ..." only apply to that mode.
 
 | Symptom | What to do |
 | --- | --- |
-| "cannot be loaded" or "not digitally signed" | Windows blocks scripts downloaded from the internet. Double-click `Start-Console.cmd`, or in the tool's folder run `Get-ChildItem -Recurse -File \| Unblock-File`. If your organization enforces a stricter execution policy, such as AllSigned, ask its administrators. |
+| "cannot be loaded" or "not digitally signed" | Windows blocks scripts downloaded from the internet. Double-click `Start-Console.cmd`, or in the tool's folder run `Unblock-File .\Agent365-Bulk-Actions.ps1`. If your organization enforces a stricter execution policy, such as AllSigned, ask its administrators. |
 | No packages returned | Confirm the tenant has an Agent 365 license and that you consented to `CopilotPackages.Read.All`. |
 | "No package named 'X'" | Run `-List` for the exact display name or id. |
 | "Multiple packages named 'X'" | Two packages share the name; pass the exact `P_` or `T_` id. |
@@ -913,7 +1055,7 @@ Use one primary mode per run. Options marked "with ..." only apply to that mode.
 | `-StaleDays` of 30 or more seems to under-report | Expected: telemetry covers about 30 days. Use `-By modified` or `-IncludeNeverSeen`. |
 | Audit search is refused | Grant `AuditLogsQuery.Read.All` (admin consent) and hold a Purview audit role. |
 | Confirm compromised says "accepted" but the state is not visible | Entra applies it a minute or two after accepting it. Check the Risky agents report in Microsoft Entra, or raise `-WaitSeconds`. The Security Administrator role and `IdentityRiskyAgent.ReadWrite.All` are required. |
-| Conditional Access check says a Defender-risky agent is not blocked now | Expected. Conditional Access reads the agent risk Entra holds, which comes from Entra's own detections or from confirming the agent compromised; Defender alerts do not change it. |
+| Conditional Access check says a Defender-risky agent is not blocked now | Conditional Access reads the risk level Entra holds for the agent, not Defender's list of alerts. Entra takes Defender's signals into account, but the agent can still be below the level your policy needs, or its alerts can be older or milder than that. The **Risk** tab of **Details...** shows both levels. To block it now, confirm it as compromised or block the package. |
 | Conditional Access check is refused | Grant `Policy.Read.All` and `IdentityRiskyAgent.Read.All` (or `IdentityRiskyAgent.ReadWrite.All`). Reading policies needs a role such as Security Reader or Conditional Access Administrator. |
 | Agent users shows nothing | The feed may be stale or the agents may not emit user-attributed events. Check the latest CloudAppEvents rows with ActionType InvokeAgent in Advanced Hunting, and widen the period. |
 | Agent users says license details could not be read | The signed-in account needs an Entra role that can read license details (License Administrator, User Administrator, Global Reader). |
@@ -922,6 +1064,7 @@ Use one primary mode per run. Options marked "with ..." only apply to that mode.
 | Blocking an MCP server is refused | Grant `Policy.ReadWrite.ConditionalAccess` (run `-SignIn` again) and hold the Conditional Access Administrator role. Conditional Access for agents also needs Microsoft 365 E7, or Agent 365 with Microsoft Entra ID P1. |
 | Removing or granting an MCP permission is refused | `Authorization_RequestDenied` on a grant means the account lacks the Cloud Application Administrator, Application Administrator or Privileged Role Administrator role; for a blueprint, leave out `-FromBlueprintGrant` so the tool changes what the blueprint passes on, which Agent ID Administrator may do. On an inheritance it means the account lacks Agent ID Administrator, or `AgentIdentityBlueprint.ReadWrite.All` has not been consented. |
 | An agent still reaches an MCP server after a block | A token issued before the block stays valid for up to an hour. Check that the block is not report-only, that the agent does not reach the server through the shared permission (block *Agent Tools*), and that it is not acting on behalf of a signed-in person or running in Copilot Studio, which Conditional Access for agents does not cover. |
+| An email to an owner or sponsor fails | The block stays. `MailboxNotEnabledForRESTAPI` means the signed-in account has no Exchange Online mailbox; an access error means `Mail.Send` was not granted. |
 | Revoking sessions is refused | Grant `User.RevokeSessions.All` (run `-SignIn` again) and use an Entra role that can manage agent user accounts, such as Agent ID Administrator. |
 | Adding a sponsor is refused | Add an owner instead (`-AsOwner`) or use the Entra admin center; the Agent ID Administrator role is required either way. |
 
