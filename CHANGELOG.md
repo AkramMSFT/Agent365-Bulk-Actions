@@ -4,6 +4,20 @@ What changed in Agent365-Bulk-Actions, newest first. This page is for reference 
 
 Each entry is dated by the day the change reached `main`. Its changes are grouped under **New features**, **Changes** and **Bug fixes**.
 
+## 2026-12-25
+
+### New features
+
+- **Always copy a fixed address on the emails to owners and sponsors.** `-NotifyCopy`, or **Always copy this address** in the console's confirmation, copies every email to one address, such as a security team's mailbox, and tells it about the agents that have nobody to email. The console keeps the address, and `-Notify` uses it too.
+
+### Changes
+
+- **A warning before a local agent block that may not work.** Defender does not quarantine files signed by a trusted publisher or files it has no hash of, and quarantines on Windows only. **Block on this device...** and `-BlockLocalAgent` now check for all three and say so before you confirm.
+
+### Bug fixes
+
+- **The guide said Microsoft's own block does not cover Claude, ChatGPT Desktop or GitHub Copilot CLI.** It now does, some of them by their launcher only. The guide lists what it covers and what it needs.
+
 ## 2026-12-24
 
 ### New features
@@ -12,7 +26,6 @@ Each entry is dated by the day the change reached `main`. Its changes are groupe
 - **Requests.** A new console page, **Agents > Requests**, and `-PendingRequests` list the agents waiting for an administrator. **Approve...** or `-ApproveRequest` applies a policy template and the audience you choose; **Reject...** or `-RejectRequest` declines a request to publish or update. Neither can be undone from the tool.
 - **Policy templates.** `-PolicyTemplates` lists the templates of the tenant, and with `-Template` the policies in one. Read-only.
 - **Email the owners and sponsors.** `-Notify`, or **Email the owners and sponsors** in the console's confirmation, tells the owners and sponsors of the agents a run blocked or unblocked, from your own mailbox. Each person gets one email with their agents, the reason (`-NotifyReason`) and who to contact (`-NotifyContact`). It is off unless you ask for it, the recipients show before you confirm, and the log records who was told.
-- **Always copy a fixed address on those emails.** `-NotifyCopy`, or **Always copy this address** in the console's confirmation, copies every email to one address, such as a security team's mailbox, and tells it about the agents that have nobody to email. The console keeps the address, and `-Notify` uses it too.
 - **Confirm an agent as safe.** `-DismissRisk` with `-ConfirmSafe`, or **Entra risk > Confirm as safe...**, tells Entra ID Protection that a detection was wrong, instead of only dismissing the risk.
 - **Skills, MCP servers and tools inside an agent's package.** The details of an agent, now under **Tools and skills**, showed only what Defender lists, which leaves out what the agent's own package holds. They now show both. `-Inventory` has the new columns `PackageHolds` and, with `-Deep`, `PackageSkills` and `PackageMcpServers`; the *Tools* filter can find agents with skills.
 - **Tools an agent called.** **Read tools called** in the details, `-Detail` and `-Inventory -Deep` (`ToolsCalled`) show the tools an agent called in the last 30 days and point out names it does not declare.
@@ -42,14 +55,12 @@ Each entry is dated by the day the change reached `main`. Its changes are groupe
 - **Names cannot rewrite the screen.** Control characters and text-direction marks in agent, tool and server names show as `?` in the terminal, so a name built from them cannot hide or change rows of the table shown before a change.
 - **Requests go to Microsoft Graph only.** The tool refuses a request to any other address, or with a `.` or `..` segment in its path, so the sign-in token cannot be sent elsewhere and an id cannot point a change at another endpoint. Catalog ids are checked before they go into an address.
 - **MCP server addresses hide their keys.** A user name, password or query value in a remote MCP server's address shows as `***`.
-- **A warning before a local agent block that may not work.** Defender does not quarantine files signed by a trusted publisher or files it has no hash of, and quarantines on Windows only. **Block on this device...** and `-BlockLocalAgent` now check for all three and say so before you confirm.
 - **`Start-Console.cmd` unblocks only the tool's script**, not every file in its folder.
 - **A security policy.** [SECURITY.md](SECURITY.md) explains how to report a vulnerability privately, what the tool keeps on disk and what it connects to.
 
 ### Bug fixes
 
 - **The guide said the risk level cannot be read.** Defender now holds it in Advanced Hunting, so the tool reads it.
-- **The guide said Microsoft's own block does not cover Claude, ChatGPT Desktop or GitHub Copilot CLI.** It now does, some of them by their launcher only. The guide lists what it covers and what it needs.
 - **The guide said Defender alerts do not change the risk Entra holds for an agent.** They do now, so a Conditional Access policy on agent risk can act on them.
 - **Agents Entra lists as at risk with no risk level were counted as risky.** Entra now also returns such records. The Conditional Access check counts only agents that have a level.
 - **A `-WhatIf` preview started with a line about the tool's own sign-in file** when the sign-in used a device code. It now lists only what would change in the tenant.
