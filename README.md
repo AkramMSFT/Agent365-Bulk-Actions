@@ -68,7 +68,7 @@ A single PowerShell tool for Microsoft Agent 365 and Microsoft 365 Copilot admin
 | Plugins and skills | Every plugin, skill and MCP server package in the catalog, what it holds, whether it is blocked and which can be blocked; and those of local agents on devices, with which of their MCP servers are in the registry | `-CatalogTools`, `-Block` |
 | Endpoint AI | Discover local AI agents and shadow AI on Defender-onboarded devices, with their telemetry and risk, and block one on a device | `-EndpointAi`, `-BlockLocalAgent`, `-UnblockLocalAgent` |
 | Containment | Verify the Entra identity is disabled with a block, preview who would lose an agent, list long-blocked agents | `-DisableIdentity`, `-Impact`, `-DeleteCandidates` |
-| Notifications | Email the owners and sponsors of the agents a run blocked or unblocked | `-Notify` |
+| Notifications | Email the owners and sponsors of the agents a run blocked or unblocked, with a copy to a fixed address if you want one | `-Notify`, `-NotifyCopy` |
 | Compromise response | Confirm an agent's Entra identity as compromised in Entra ID Protection, dismiss the risk or confirm the agent as safe, and end the sessions of its user accounts | `-ConfirmCompromised`, `-DismissRisk`, `-ConfirmSafe`, `-RevokeSessions` |
 | Conditional Access | See what really stops each agent, per way it signs in, from Entra's What If evaluator and its real sign-ins | `-CheckConditionalAccess` |
 | Policy | Declare rules once, review the plan, apply it | `-Policy`, `-Apply` |
@@ -174,7 +174,7 @@ With your own app, `-SignIn` asks only for what the app was granted. A mode that
 - **The token goes to Microsoft Graph only.** Every request must go to `https://graph.microsoft.com`, and a path holding a `.` or `..` segment is refused, so an id from the tenant or a file cannot point a change at another endpoint. See [SECURITY.md](SECURITY.md) for what the tool keeps on disk and what it connects to.
 - **Revoking sessions is the exception.** It cannot be undone and needs nothing undone: the agent signs in again, subject to any block in place. It writes a log of its own (`name-revoke.csv` beside `-OutFile`) so the log of the block it follows stays usable by `-Undo`.
 - **Agents already in the target state are skipped.**
-- **Emails are off unless you ask for them.** `-Notify` lists who would be told before the confirmation, writes to nobody else, and sends after the change is made. An email cannot be undone. If one fails, the block stays and the log says so.
+- **Emails are off unless you ask for them.** `-Notify` lists who would be told before the confirmation, writes to nobody but them and the copy address you set, and sends after the change is made. An email cannot be undone. If one fails, the block stays and the log says so.
 - **Throttling is handled.** HTTP 429 and transient 5xx responses are retried with the service's delay; large reads are batched and writes are paced.
 - **Errors say why.** A failed call shows the service's own error code and message and the request that failed.
 
@@ -261,14 +261,16 @@ Blocking is fully reversible with `-Unblock`. Add `-RevokeSessions` to apply it 
 .\Agent365-Bulk-Actions.ps1 -Block "Contoso HR Agent" -Notify -WhatIf          # who would be emailed; nothing is sent
 .\Agent365-Bulk-Actions.ps1 -Stale -StaleDays 60 -Notify -NotifyReason "Not used for 60 days" -NotifyContact ai-admins@contoso.com -OutFile .\run.csv
 .\Agent365-Bulk-Actions.ps1 -Undo .\run.csv -Notify                            # reverse the run and tell the same people
+.\Agent365-Bulk-Actions.ps1 -Risky -Notify -NotifyCopy ai-security@contoso.com   # also copy every email to a fixed address
 ```
 
 `-Notify` works with every mode that blocks or unblocks agents. In the console, tick **Email the owners and sponsors** in the confirmation.
 
 - **Who gets it.** The agent's owner, and the owners and sponsors of its Entra identity. Each person gets one email that lists all of their agents. Disabled accounts, agents' own accounts, people with no email address and groups are left out, and the preview names each agent nobody can be emailed about. Most store and Microsoft agents have no owner in your tenant.
+- **Always copy one address.** `-NotifyCopy`, or **Always copy this address** in the console's confirmation, puts one address, such as a security team's mailbox, in the Cc of every email. It also gets an email of its own that lists the agents nobody can be emailed about, so it hears about every agent the run changed. The console keeps the address for the next time, and `-Notify` on the command line uses it too, for the same Windows account; the preview names it. `-NotifyCopy` replaces it for one run, and `-NotifyCopy ''` sends no copies. Owners and sponsors see the address. For several people, use a shared mailbox or a distribution list.
 - **What it says.** Which agents were blocked or unblocked, whether their Entra identity was disabled too (known only with `-DisableIdentity`), your `-NotifyReason`, and who to contact. Without `-NotifyContact`, replies come to you.
 - **When not to use it.** When an agent may be compromised, its owner's account may be too. Leave `-Notify` out and speak to the owner another way.
-- **In the log.** The `Notified` column records who was emailed, for which agent an email failed, and why nobody was told.
+- **In the log.** The `Notified` column records who was emailed, for which agent an email failed, why nobody was told, and the address that got a copy.
 - **What it does not cover.** Blocks made in the Microsoft 365 admin center or by another tool. Microsoft documents a notification of its own to the creator when a Copilot Studio agent is blocked in the admin center.
 
 ### Find stale agents
@@ -513,11 +515,21 @@ Things to know:
 In the console, select a tool on the Shadow AI page and press **Block on this device...** (or **Remove block**). A **Blocked** column shows what is blocked.
 
 - **What it does.** It creates a Microsoft Defender custom detection rule named `Agent365 Bulk Actions: block <tool> on <device>`. The rule matches only that device and only the program files the tool was seen running from, and its action is *stop and quarantine file*. A version folder in the path (for example `Claude_1.52.3.0`) matches any version, so an update is covered. Other devices are not affected.
-- **Why not Microsoft's own block.** The Shadow AI page in the Microsoft 365 admin center blocks only OpenClaw, Node.js-based agents (blocking one blocks them all, and Node.js with them) and VS Code extensions, through an Intune policy on managed Windows devices. Ollama, Claude, GitHub Copilot CLI and ChatGPT Desktop are listed as not blockable there.
+- **What it may not stop.** Microsoft [documents this action](https://learn.microsoft.com/defender-endpoint/respond-file-alerts) for Windows only, and not for files signed by Microsoft or by a trusted publisher. Many well-known tools are signed, among them Claude and GitHub Copilot CLI. The rule also names each file by its hash, and Defender does not record one for every file: it had none for the program of Claude Code, which is about 380 MB. In all these cases the rule may only raise alerts while the tool keeps running. Before you confirm, the tool looks up the signature and the hash of each file and the system the device runs, and warns you. It still lets you go on, so check the device after the rule has run.
+- **When to use Microsoft's own block instead.** The Microsoft 365 admin center (**Agents** > **All agents**, and its **Shadow AI** tab) blocks many known tools through Intune, on enrolled Windows devices only:
+
+  | What it blocks | For example | What to know |
+  | --- | --- | --- |
+  | The program | Claude Code, Claude Desktop, Cursor, Warp | Uses App Control for Business, for the device groups you choose. Every device in a group must already enforce it. Up to 24 hours. Only an Intune administrator can remove the block, in Intune. |
+  | The launcher only | ChatGPT Desktop, GitHub Copilot CLI, Windsurf | The same, and other ways of starting the tool may still work. |
+  | A VS Code extension | Claude Code, Cline, Codex and GitHub Copilot for VS Code | All enrolled Windows devices. Up to 8 hours. |
+  | Node.js | OpenClaw, Gemini CLI | All enrolled Windows devices, and everything else that runs on Node.js stops too. Up to 8 hours. |
+
+  Ollama, LM Studio and Codex CLI are among the tools it cannot block. [Microsoft's list](https://learn.microsoft.com/microsoft-agent-365/admin/agent-local#supported-local-agents) is the current one (checked on 2026-12-24). No public API for this block is documented, so this tool cannot set it for you.
 - **Timing.** Defender runs the rule when it is created and then every hour. The files are stopped and quarantined each time it finds them, so the effect is not instant.
 - **What cannot be blocked.** MCP server and model-file rows (they are not programs of their own), files in the Windows folder, and Microsoft's own app packages. A tool installed from the Microsoft Store is allowed, with a warning: Defender may not be able to quarantine files in that protected folder.
-- **Undo.** Deleting the rule (`-UnblockLocalAgent`, `-Undo`, **Remove block**) stops further quarantines. Files already quarantined stay quarantined until you restore them in Microsoft Defender. The service accepts the delete at once, but its rule list can keep showing the rule for several minutes.
-- **Requirements.** The `CustomDetection.ReadWrite.All` permission, and a Defender role that manages custom detections and can remediate files, such as Security Administrator. The device must be onboarded to Defender for Endpoint.
+- **Undo.** Deleting the rule (`-UnblockLocalAgent`, `-Undo`, **Remove block**) stops further quarantines. Files already quarantined stay quarantined until an administrator restores them on the device with `MpCmdRun.exe`; see [Restore file from quarantine](https://learn.microsoft.com/defender-endpoint/respond-file-alerts#restore-file-from-quarantine). The service accepts the delete at once, but its rule list can keep showing the rule for several minutes.
+- **Requirements.** The `CustomDetection.ReadWrite.All` permission, and a Defender role that manages custom detections and can remediate files, such as Security Administrator, with access to the device. The device must run Windows and be onboarded to Defender for Endpoint, with Microsoft Defender Antivirus at least in passive mode. Nothing has to be installed on it.
 
 
 ### Contain and clean up
@@ -884,7 +896,7 @@ A Windows desktop app over the same catalog, laid out like the Agent 365 portal:
 
 **Which agents a page covers.** Tick agents on All agents and the other pages cover only those; with nothing ticked they cover every agent, and the top bar says which. A page reads its data the first time it opens. Tools, Users, Alerts, Purview audit and Policy hits read it for every agent, so a change of ticked agents only filters what they hold; Conditional Access reads again. A page's **Refresh** button reads it again on demand. **Refresh catalog** reads the catalog again, and each page then reads its data again when you next open it.
 
-**Light and dark mode.** The button beside **Refresh catalog** offers **Light**, **Dark** and **Use Windows setting**, which is how the console starts and follows the Windows app mode. A choice applies at once: nothing is read again, and ticked agents, filters and **Undo last run** stay as they are. It is kept for the next time in `%LOCALAPPDATA%\Agent365-Bulk-Actions\settings.json`. Small message boxes and file dialogs come from Windows and keep its look.
+**Light and dark mode.** The button beside **Refresh catalog** offers **Light**, **Dark** and **Use Windows setting**, which is how the console starts and follows the Windows app mode. A choice applies at once: nothing is read again, and ticked agents, filters and **Undo last run** stay as they are. It is kept for the next time in `%LOCALAPPDATA%\Agent365-Bulk-Actions\settings.json`, beside the address to copy on emails. Small message boxes and file dialogs come from Windows and keep its look.
 
 **All agents.** The filters sit in a panel above the table, each list under its own label. The command bar at the top of the table groups the actions: **Details...** and **AI activity...** to read; **Restrict access...**, **Assign owner...**, **Apply suggested** and **Entra risk** to govern; **Unblock selected** and **Block selected**; and **Export** and **Undo last run** on the right. Under the table are the selection count, **Select visible**, **Clear selection** and **Verify identity state**.
 
@@ -893,7 +905,7 @@ A Windows desktop app over the same catalog, laid out like the Agent 365 portal:
 | Find agents | Search by name, publisher, platform or id, and by tag, risk indicator or Entra detection once those columns are loaded. Filter All, Active or Blocked, and optionally Copilot agents only. **Reset filters** clears everything. Hover a cell that is cut off to read all of it. |
 | Filter by analysis | *Stale*, *Risk* (from alerts, detections or both), *Risk level* (Defender's risk level and indicators, and Entra's risk detections), *Ownership*, *Blocked*, *Tools*, *Permissions* and *Access* dropdowns. Each defaults to **No filter**. The matching columns fill in. *Match All* needs every active Stale, Risk and Risk level filter; *Any* accepts any one of them. Stale, Risk and Blocked reuse their Defender query for ten minutes, so another threshold shows at once; **Refresh catalog** reads it again. |
 | Filter any column | Every column header has a small funnel beside its name. It opens a box with a text search (matches part of a value, in any case) and the values the column holds, with how many agents have each; tick some to show only those. Text and ticked values work together. A filtered column's funnel turns blue and filled, the filters of different columns add up, and they combine with the filters above. **Reset filters** clears them all, and a filter ends when its column leaves the screen. Click the column name, not the funnel, to sort. |
-| Block or unblock | Tick rows (or **Select visible**), then **Block selected** or **Unblock selected**. A confirmation lists the agents with their active users and last use. **Verify identity state** adds a check that the Entra identity ends up disabled (or enabled again after an unblock). **Email the owners and sponsors** shows who would be told and takes a reason. |
+| Block or unblock | Tick rows (or **Select visible**), then **Block selected** or **Unblock selected**. A confirmation lists the agents with their active users and last use. **Verify identity state** adds a check that the Entra identity ends up disabled (or enabled again after an unblock). **Email the owners and sponsors** shows who would be told, takes a reason, and takes an address that always gets a copy. |
 | Fix ownership | *Ownership > Needs an owner* lists shared agents with no usable owner and a suggestion; tick the rows and press **Apply suggested** (enabled once a ticked row has a suggestion). **Assign owner...** opens a searchable Entra directory picker. |
 | Add accountability | *Ownership > Missing an Entra sponsor* (or *sponsor or owner*) lists identities with a gap; **Apply suggested** adds the proposed person after a confirmation. |
 | Restrict access | Tick rows and press **Restrict access...** to choose nobody, the owner only, named users and groups (searchable picker, Users or Groups) or everyone. Tick **Also apply this choice to deployment** to make who the agent is installed for follow the same choice (nobody, the same users and groups, or everyone); there is no separate deployment list. The *Access* filter lists agents open to everyone, restricted or closed. |
@@ -974,6 +986,7 @@ Use one primary mode per run. Options marked "with ..." only apply to that mode.
 | `-Notify` | block, unblock, select, FromCsv, stale, risky, policy, undo | switch | Email the owners and sponsors of the agents that were blocked or unblocked. |
 | `-NotifyReason` | `-Notify` | text, up to 500 characters | Why, as it should read in the email. |
 | `-NotifyContact` | `-Notify` | text or an email address | Who to contact with questions. An address also receives the replies. Default: replies come to you. |
+| `-NotifyCopy` | `-Notify` | one email address | Gets a copy of every email, and is told about agents with nobody to email. Default: the address saved in the console, if any; `''` for none. |
 | `-Impact` | block, unblock, stale, risky | switch | Show active users, sessions and last use before acting. |
 | `-StaleDays` | `-Stale` | 1 to 3650 | Age threshold in days. |
 | `-By` | `-Stale` | `activity` (default), `modified` | Telemetry or manifest age. |

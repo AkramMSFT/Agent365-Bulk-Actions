@@ -16,7 +16,7 @@ There is one version of the tool, the `main` branch, and fixes are made there. T
 - **Names cannot rewrite the screen.** Control characters and text-direction marks in names from the tenant show as `?` in the terminal. MCP server addresses are shown without user names, passwords or query values.
 - **Least privilege.** Read-only modes ask for read permissions only. Write permissions are asked for once a change is confirmed. See [Permissions](README.md#permissions).
 - **Every write can be previewed and undone.** See the [Safety model](README.md#safety-model).
-- **Emails go to owners and sponsors only.** Nothing is sent unless you add `-Notify` or tick the box in the console, and the recipients show first. The emails are plain text and leave from your own mailbox through Microsoft Graph. A name from the tenant is kept to one line, so it cannot add text of its own.
+- **Emails go to owners and sponsors, and to one copy address if you set it.** Nothing is sent unless you add `-Notify` or tick the box in the console, and the recipients show first. The copy address is kept in the console settings, so check it in the preview. The emails are plain text and leave from your own mailbox through Microsoft Graph. A name from the tenant is kept to one line, so it cannot add text of its own.
 
 ## What the tool keeps on disk
 
@@ -26,7 +26,7 @@ There is one version of the tool, the `main` branch, and fixes are made there. T
 | Run logs | `-OutFile`, and `%LOCALAPPDATA%\Agent365-Bulk-Actions\logs` for the console | Agent names and ids, and the state each had before a change, so it can be undone. With `-Notify`, also the addresses that were emailed. |
 | Log record | `%LOCALAPPDATA%\Agent365-Bulk-Actions\written-logs.json` | The SHA-256 hash of each log the tool wrote, so `-Undo` can tell them from logs written elsewhere or changed since. |
 | Update check | `%LOCALAPPDATA%\Agent365-Bulk-Actions\update-check.json` | When the check ran and the file ids compared. |
-| Console settings | `%LOCALAPPDATA%\Agent365-Bulk-Actions\settings.json` | The light or dark mode you chose. |
+| Console settings | `%LOCALAPPDATA%\Agent365-Bulk-Actions\settings.json` | The light or dark mode you chose, and the address that gets a copy of the emails to owners and sponsors. |
 | Exports | Where you save them | What you exported. |
 
 Treat run logs and exports as confidential: they describe your tenant's agents. To remove the saved sign-in, run `Disconnect-MgGraph`, which signs out and clears the module's token cache.

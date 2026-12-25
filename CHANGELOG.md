@@ -4,6 +4,20 @@ What changed in Agent365-Bulk-Actions, newest first. This page is for reference 
 
 Each entry is dated by the day the change reached `main`. Its changes are grouped under **New features**, **Changes** and **Bug fixes**.
 
+## 2026-12-25
+
+### New features
+
+- **Always copy a fixed address on the emails to owners and sponsors.** `-NotifyCopy`, or **Always copy this address** in the console's confirmation, copies every email to one address, such as a security team's mailbox, and tells it about the agents that have nobody to email. The console keeps the address, and `-Notify` uses it too.
+
+### Changes
+
+- **A warning before a local agent block that may not work.** Defender does not quarantine files signed by a trusted publisher or files it has no hash of, and quarantines on Windows only. **Block on this device...** and `-BlockLocalAgent` now check for all three and say so before you confirm.
+
+### Bug fixes
+
+- **The guide said Microsoft's own block does not cover Claude, ChatGPT Desktop or GitHub Copilot CLI.** It now does, some of them by their launcher only. The guide lists what it covers and what it needs.
+
 ## 2026-12-24
 
 ### New features

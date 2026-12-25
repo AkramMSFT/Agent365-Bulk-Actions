@@ -49,8 +49,8 @@
   Preview a block by display name or package id (P_ or T_). Remove -WhatIf to apply; -Undo <log> reverses it.
 
 .EXAMPLE
-  .\Agent365-Bulk-Actions.ps1 -Block "Contoso HR Agent" -Notify -NotifyReason "Policy review" -NotifyContact ai-admins@contoso.com
-  Block an agent, then email its owners and sponsors from your own mailbox. Works with every mode that blocks or unblocks.
+  .\Agent365-Bulk-Actions.ps1 -Block "Contoso HR Agent" -Notify -NotifyReason "Policy review" -NotifyContact ai-admins@contoso.com -NotifyCopy ai-security@contoso.com
+  Block an agent, then email its owners and sponsors from your own mailbox, with a copy to a fixed address. Works with every mode that blocks or unblocks.
 
 .EXAMPLE
   .\Agent365-Bulk-Actions.ps1 -Select -AgentsOnly
@@ -372,6 +372,9 @@ param(
     [ValidateLength(0, 200)]
     [string]$NotifyContact,                   # Notify: who to contact with questions. An email address also receives the replies. Default: reply to you
 
+    [ValidateLength(0, 254)]
+    [string]$NotifyCopy,                      # Notify: one address that gets a copy of every email, and is told about agents with nobody to email. Default: the one saved in the console; '' for none
+
     [string]$OutFile,                         # write a per-agent result log (.csv or .json)
 
     [Parameter(ParameterSetName = 'Stale')]
@@ -496,7 +499,9 @@ if ($Action -eq 'assign' -and $PSCmdlet.ParameterSetName -ne 'Accountability') {
 if ($Action -eq 'reassign' -and $PSCmdlet.ParameterSetName -ne 'Ownerless') { throw '-Action reassign is only valid with -Ownerless. Use -Reassign <agents> -To <user> for manual assignment.' }
 if (($IncludeSharedBlueprint -or $GrantMissing -or $FromBlueprintGrant) -and $Via -ne 'Permission') { throw '-IncludeSharedBlueprint, -GrantMissing and -FromBlueprintGrant go with -Via Permission.' }
 if (($ExceptMcp -or $GrantMissing) -and @($BlockMcp | ForEach-Object { $_ -split '\s*[,;]\s*' }) -notcontains 'All') { throw '-ExceptMcp and -GrantMissing go with -BlockMcp All.' }
-if (($NotifyReason -or $NotifyContact) -and -not $Notify) { throw '-NotifyReason and -NotifyContact go with -Notify.' }
+if (($NotifyReason -or $NotifyContact -or $NotifyCopy) -and -not $Notify) { throw '-NotifyReason, -NotifyContact and -NotifyCopy go with -Notify.' }
+$script:MailAddressPattern = '^[^@\s\p{C}<>,;]+@[^@\s\p{C}<>,;]+\.[^@\s\p{C}<>,;]+\z'
+if ($NotifyCopy -and $NotifyCopy -notmatch $script:MailAddressPattern) { throw '-NotifyCopy takes one email address.' }
 if ($Notify -and $PSCmdlet.ParameterSetName -notin 'Block', 'Unblock', 'Select', 'FromCsv', 'Stale', 'Risky', 'Policy', 'Undo') { throw '-Notify goes with a mode that blocks or unblocks agents.' }
 # Reading packages and changing who can use them are on v1.0. Block, unblock and reassign exist only on beta
 # (v1.0 answers "Resource not found for the segment 'block'").
@@ -2131,7 +2136,7 @@ function Get-EndpointAiDetailRows {
     if ($Row.Version) { & $add 'Overview' 'Version' $Row.Version }
     & $add 'Overview' 'Status' $Row.Status
     if ($Row.Blocked) { & $add 'Overview' 'Block' 'A Defender rule stops and quarantines its files on this device each time they appear.' }
-    else { $why = Test-LocalAgentBlockable $Row; & $add 'Overview' 'Block' $(if ($why) { "Cannot be blocked. $why" } else { 'Can be blocked: Block on this device stops and quarantines its files on this device only.' }) }
+    else { $why = Test-LocalAgentBlockable $Row; & $add 'Overview' 'Block' $(if ($why) { "Cannot be blocked. $why" } else { "Can be blocked: Block on this device stops and quarantines its files on this device only. $(Get-LocalAgentBlockWarning $Row)".Trim() }) }
     & $add 'Overview' 'Seen by' $Row.Sources
     & $add 'Overview' 'First / last seen' ("{0}  /  {1}" -f (Format-When $Row.FirstSeen), (Format-When $Row.LastSeen))
     if ($Row.Runs) { & $add 'Overview' 'Process starts' ([string]$Row.Runs) }
@@ -2629,8 +2634,8 @@ function ConvertTo-ToolExportRows {
 }
 
 # ---------------------------------------------------------------------------------------------
-# Block a local AI agent on one device. Microsoft's own block (Shadow AI in the admin center) covers only OpenClaw, Node.js-based
-# agents and VS Code extensions, and acts through Intune. This uses a Defender custom detection rule instead: the rule matches
+# Block a local AI agent on one device. Microsoft's own block (the admin center) acts through Intune on groups of enrolled Windows
+# devices, covers a set list of agents and has no public API. This uses a Defender custom detection rule instead: the rule matches
 # the tool's files on that device and stops and quarantines them each time they appear.
 # Deleting the rule stops further quarantines. Files already quarantined stay quarantined until restored in Microsoft Defender.
 # ---------------------------------------------------------------------------------------------
@@ -2703,12 +2708,48 @@ function Test-LocalAgentBlockable {
     ''
 }
 
-# A caution that does not stop the block: files in the Microsoft Store folder are protected, so quarantine may not work.
+# What Defender knows of the files a block would match: "device id|path" in lower case -> its hash, and its publisher when Windows
+# trusts the signature. Returns nothing when that cannot be read.
+function Get-LocalAgentFileFacts {
+    param([object[]]$Rows)
+    $facts = @{}
+    $files = @($Rows | ForEach-Object { Get-LocalAgentBlockPaths -Row $_ -Raw } | ForEach-Object { ($_ -split '[\\/]')[-1] } | Get-Distinct)
+    if ($files.Count -eq 0) { return $facts }
+    $query = @"
+DeviceProcessEvents
+| where Timestamp > ago(30d)
+| where DeviceId in ($(ConvertTo-KqlList @($Rows | ForEach-Object { [string]$_.DeviceId } | Get-Distinct))) and FileName in~ ($(ConvertTo-KqlList $files))
+| summarize SHA1 = take_anyif(SHA1, isnotempty(SHA1)) by DeviceId, FolderPath
+| join kind=leftouter (DeviceFileCertificateInfo | where Timestamp > ago(30d) and isnotempty(SHA1) | summarize arg_max(Timestamp, Signer, IsTrusted) by SHA1 | where tobool(IsTrusted)) on SHA1
+| project DeviceId, FolderPath, SHA1, Signer
+"@
+    try { foreach ($r in (Invoke-HuntingQuery -Query $query)) { $facts[("$($r.DeviceId)|$($r.FolderPath)").ToLowerInvariant()] = [pscustomobject]@{ Hash = [string]$r.SHA1; Signer = [string]$r.Signer } } }
+    catch { Write-Verbose $_.Exception.Message; return $null }
+    $facts
+}
+
+# Cautions that do not stop the block. Defender quarantines files on Windows only, by their hash, not those of a trusted publisher, and
+# perhaps not those in the protected Microsoft Store folder. Facts is what Get-LocalAgentFileFacts returned: nothing means it could not tell.
 function Get-LocalAgentBlockWarning {
-    param([object]$Row)
-    if (@(Get-LocalAgentBlockPaths -Row $Row -Raw | Where-Object { $_ -match '(?i)\\WindowsApps\\' }).Count) {
-        'Installed from the Microsoft Store. Defender may not be able to quarantine files in that protected folder, so the block might not take effect. Check the device after the rule has run.'
-    } else { '' }
+    param([object]$Row, [AllowNull()][hashtable]$Facts = @{})
+    $paths = @(Get-LocalAgentBlockPaths -Row $Row -Raw)
+    $os = [string]$Row.Evidence.Device.OSPlatform
+    $why = @(
+        if (($os -and $os -notlike 'Windows*') -or (-not $os -and @($paths | Where-Object { $_.StartsWith('/') }).Count)) {
+            'The device does not run Windows{0}. Defender stops and quarantines files on Windows only.' -f $(if ($os) { " (it runs $os)" })
+        } elseif ($null -eq $Facts) {
+            'What Defender knows of its files could not be read. It does not quarantine files signed by a trusted publisher, or files it has no hash of.'
+        } else {
+            $known = @($paths | ForEach-Object { $Facts[("$($Row.DeviceId)|$_").ToLowerInvariant()] } | Where-Object { $_ })
+            $bare = @($known | Where-Object { -not $_.Hash }); $signed = @($known | Where-Object { $_.Signer })
+            if ($bare.Count) { 'Defender recorded no hash for {0}, and the rule can only quarantine a file by its hash.' -f $(if ($bare.Count -eq $paths.Count) { 'its files' } else { "$($bare.Count) of its $($paths.Count) files" }) }
+            if ($signed.Count) {
+                '{0} signed by a trusted publisher ({1}). Defender does not quarantine such files.' -f $(if ($signed.Count -eq $paths.Count) { 'Its files are' } else { "$($signed.Count) of its $($paths.Count) files are" }), (@($signed | ForEach-Object { Get-ConsoleSafeText $_.Signer } | Get-Distinct) -join ' and ')
+            }
+        }
+        if (@($paths | Where-Object { $_ -match '(?i)\\WindowsApps\\' }).Count) { 'Installed from the Microsoft Store. Defender may not be able to quarantine files in that protected folder.' }
+    )
+    if ($why.Count) { ($why -join ' ') + ' The rule may only raise alerts, and the tool may keep running. Check the device after the rule has run. For many tools, Microsoft has a block of its own under Agents in the Microsoft 365 admin center.' } else { '' }
 }
 # The hunting query the rule runs: that device, and only the files this tool was seen running from.
 function New-LocalAgentBlockQuery {
@@ -7976,22 +8017,27 @@ function Show-NotifyPreview {
     Write-Host ("{0} person(s) will get an email after the {1}:" -f @($plan.People).Count, $Action) -ForegroundColor Cyan
     $plan.People | Select-Object @{ n = 'person'; e = { $_.Name } }, @{ n = 'email'; e = { $_.Email } }, @{ n = 'agents'; e = { @($_.Agents | ForEach-Object { "$($_.Name) ($($_.Role))" }) -join '; ' } } |
         ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
+    if ($NotifyCopy) { Write-Host "Every email is copied to $NotifyCopy." -ForegroundColor Cyan }
     if ($plan.Nobody.Count) {
-        Write-Host ("Nobody can be emailed about {0} agent(s):" -f $plan.Nobody.Count) -ForegroundColor Yellow
+        Write-Host ("Nobody can be emailed about {0} agent(s){1}:" -f $plan.Nobody.Count, $(if ($NotifyCopy) { ', so only the copy address is told' })) -ForegroundColor Yellow
         $plan.Nobody | Select-Object @{ n = 'agent'; e = { $_.Agent } }, @{ n = 'why'; e = { $_.Why } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
     }
 }
 
-# The email to one person, as plain text so that nothing in a name can act as markup.
+# The email to one person, as plain text so that nothing in a name can act as markup. An agent without a role is one that only the
+# copy address is told about, and says why.
 function New-NoticeMail {
-    param([object]$Person, [object[]]$Agents, [ValidateSet('block', 'unblock')][string]$Action, [string]$Reason, [string]$Contact)
+    param([object]$Person, [object[]]$Agents, [ValidateSet('block', 'unblock')][string]$Action, [string]$Reason, [string]$Contact, [string]$Copy)
     $many = @($Agents).Count -gt 1
     $lines = @(
         "Hello $(Get-MailLine $(if ($Person.Name) { $Person.Name } else { $Person.Email })),"
         ''
         "An administrator $($Action)ed $(if ($many) { 'these agents' } else { 'this agent' }):"
         ''
-        foreach ($a in $Agents) { '- "{0}" ({1}). You are its {2}.{3}' -f (Get-MailLine $a.Name), $a.Platform, $a.Role, $(if ($a.IdentityDisabled) { ' Its Microsoft Entra identity is disabled too.' }) }
+        foreach ($a in $Agents) {
+            $why = if ($a.Role) { "You are its $($a.Role)." } else { "No owner or sponsor was emailed: $(Get-MailLine $a.Why 300)." }
+            '- "{0}" ({1}). {2}{3}' -f (Get-MailLine $a.Name), $a.Platform, $why, $(if ($a.IdentityDisabled) { ' Its Microsoft Entra identity is disabled too.' })
+        }
         ''
         if ($Reason) { "Reason: $(Get-MailLine $Reason 500)"; '' }
         if ($Action -eq 'block') { 'While an agent is blocked, people cannot use it in Microsoft 365 Copilot and the other Microsoft 365 apps it was available in. It was not deleted, and an administrator can unblock it.' }
@@ -8004,12 +8050,14 @@ function New-NoticeMail {
         body = @{ contentType = 'Text'; content = $lines -join "`r`n" }
         toRecipients = @(@{ emailAddress = @{ address = $Person.Email } })
     }
-    if ($Contact -match '^[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+$') { $message['replyTo'] = @(@{ emailAddress = @{ address = $Contact } }) }
+    if ($Copy) { $message['ccRecipients'] = @(@{ emailAddress = @{ address = $Copy } }) }
+    if ($Contact -match $script:MailAddressPattern) { $message['replyTo'] = @(@{ emailAddress = @{ address = $Contact } }) }
     @{ message = $message }
 }
 
-# Email the owners and sponsors of the agents a run changed, and note on each record who was told. The change is already made, so a
-# failure here is reported and never thrown.
+# Email the owners and sponsors of the agents a run changed, and note on each record who was told. The copy address gets a copy of
+# each email, and one of its own about the agents that have nobody to email. The change is already made, so a failure here is
+# reported and never thrown.
 function Send-AgentNotice {
     param([object[]]$Packages, [object[]]$Records, [string]$Action)
     $script:NotifySummary = ''
@@ -8022,18 +8070,26 @@ function Send-AgentNotice {
         Write-Warning ("{0} {1}" -f $script:NotifySummary, $_.Exception.Message); return
     }
     foreach ($x in $plan.Nobody) { $recordOf[$x.Id].Notified = "Nobody: $($x.Why)" }
-    $sent = 0; $failed = 0; $refused = $false
-    foreach ($person in $plan.People) {
-        $mark = ''
+    $letters = @(foreach ($p in $plan.People) { [pscustomobject]@{ Person = $p; Copy = $(if ($p.Email -ne $NotifyCopy) { $NotifyCopy }) } })
+    if ($NotifyCopy -and $plan.Nobody.Count) {
+        $packageOf = @{}; foreach ($p in $Packages) { $packageOf[[string]$p.id] = $p }
+        $rest = @($plan.Nobody | ForEach-Object { [pscustomobject]@{ Id = $_.Id; Name = $_.Agent; Platform = (Get-PlatformLabel $packageOf[$_.Id] $null); Role = ''; Why = $_.Why } })
+        $letters += [pscustomobject]@{ Person = [pscustomobject]@{ Name = ''; Email = $NotifyCopy; Agents = $rest }; Copy = '' }
+    }
+    $sent = 0; $failed = 0; $refused = $false; $copied = @{}
+    foreach ($letter in $letters) {
+        $person = $letter.Person; $mark = ''
+        $direct = [bool]$person.Agents[0].Role   # to an owner or sponsor, not to the copy address alone
+        $about = "{0}, about {1} agent(s){2}" -f $person.Email, $person.Agents.Count, $(if ($letter.Copy) { ", copy to $($letter.Copy)" } elseif (-not $direct) { ' with nobody to email' })
         if ($refused) { $failed++; $mark = ' (failed)' }
-        elseif (-not (Test-Proceed ("{0}, about {1} agent(s)" -f $person.Email, $person.Agents.Count) 'Send an email')) { $mark = ' (preview)' }
+        elseif (-not (Test-Proceed $about 'Send an email')) { $mark = ' (preview)' }
         else {
             $agents = @($person.Agents | Select-Object *, @{ n = 'IdentityDisabled'; e = { [string]$recordOf[$_.Id].Identity -like 'Disabled*' } })
-            $mail = New-NoticeMail -Person $person -Agents $agents -Action $Action -Reason $NotifyReason -Contact $NotifyContact
+            $mail = New-NoticeMail -Person $person -Agents $agents -Action $Action -Reason $NotifyReason -Contact $NotifyContact -Copy $letter.Copy
             try {
                 # Sent once: a request that failed after the service accepted it would otherwise send the email twice.
                 Invoke-Graph -Method POST -Uri 'https://graph.microsoft.com/v1.0/me/sendMail' -Body ($mail | ConvertTo-Json -Depth 6) -ContentType 'application/json' -Once | Out-Null
-                Write-Host ("  EMAIL {0}, about {1} agent(s)" -f $person.Email, $person.Agents.Count) -ForegroundColor Green; $sent++
+                Write-Host "  EMAIL $about" -ForegroundColor Green; if ($direct) { $sent++ }
             } catch {
                 $message = $_.Exception.Message; $failed++; $mark = ' (failed)'
                 if ($message -match 'MailboxNotEnabled|MailboxNotFound') { $refused = $true; $message += ' (the signed-in account needs an Exchange Online mailbox)' }
@@ -8041,10 +8097,16 @@ function Send-AgentNotice {
                 Write-Host ("  EMAIL FAILED {0} -> {1}" -f $person.Email, $message) -ForegroundColor Red
             }
         }
-        foreach ($a in $person.Agents) { $r = $recordOf[$a.Id]; $r.Notified = @(@($r.Notified) + "$($person.Email)$mark" | Where-Object { $_ }) -join '; ' }
+        foreach ($a in $person.Agents) {
+            if ($direct) { $r = $recordOf[$a.Id]; $r.Notified = @(@($r.Notified) + "$($person.Email)$mark" | Where-Object { $_ }) -join '; ' }
+            # An agent can be in several emails: one copy that was sent is enough to say so.
+            if (($letter.Copy -or -not $direct) -and $copied[$a.Id] -ne '') { $copied[$a.Id] = $mark }
+        }
     }
-    if ($sent + $failed -eq 0 -and $plan.People.Count) { return }   # -WhatIf
-    $script:NotifySummary = '{0} emailed{1}{2}.' -f $(if ($sent -eq 1) { '1 person' } else { "$sent people" }), $(if ($failed) { ", $failed email(s) failed" }), $(if ($plan.Nobody.Count) { ", nobody to email about $($plan.Nobody.Count) agent(s)" })
+    foreach ($id in $copied.Keys) { $recordOf[$id].Notified += "; $NotifyCopy (copy)$($copied[$id])" }
+    if ($letters.Count -and @($copied.Values) -notcontains '' -and $sent + $failed -eq 0) { return }   # -WhatIf
+    $script:NotifySummary = '{0} emailed{1}{2}{3}.' -f $(if ($sent -eq 1) { '1 person' } else { "$sent people" }), $(if (@($copied.Values) -contains '') { ", copy sent to $NotifyCopy" }),
+        $(if ($failed) { ", $failed email(s) failed" }), $(if ($plan.Nobody.Count) { ", nobody to email about $($plan.Nobody.Count) agent(s)" })
     Write-Host $script:NotifySummary -ForegroundColor Cyan
 }
 
@@ -8202,7 +8264,7 @@ $script:ThemeChoice = 'System'
 $script:ThemeBrushes = $null
 $script:SettingsFile = Join-Path (Split-Path -Parent $script:UpdateCheckFile) 'settings.json'
 
-# The console's own settings. A file that cannot be read counts as no settings.
+# What was chosen in the console. A file that cannot be read counts as no settings.
 function Get-ConsoleSetting {
     param([string]$Path = $script:SettingsFile)
     if (Test-Path -LiteralPath $Path) {
@@ -8217,6 +8279,12 @@ function Set-ConsoleSetting {
     $settings[$Name] = $Value
     $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) -ErrorAction Stop
     $settings | ConvertTo-Json | Set-Content -LiteralPath $Path -Encoding utf8 -ErrorAction Stop
+}
+
+# The address that gets a copy of every email to owners and sponsors, as last set in the console. -Notify uses it too.
+function Get-SavedNotifyCopy {
+    $saved = [string](Get-ConsoleSetting)['NotifyCopy']
+    if ($saved.Length -le 254 -and $saved -match $script:MailAddressPattern) { $saved } else { '' }
 }
 
 # The theme to open in: the one chosen in the console, otherwise the Windows app setting.
@@ -9464,6 +9532,9 @@ $ConfirmXaml = @'
         <TextBlock x:Name="NotifyNote" Foreground="{DynamicResource Muted}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,10"/>
         <TextBlock Text="Reason to include (optional)" Style="{StaticResource FieldLabel}"/>
         <TextBox x:Name="NotifyReasonBox" MaxLength="500" Padding="8,6" BorderBrush="{DynamicResource LineStrong}" TextWrapping="Wrap" MaxHeight="80" VerticalScrollBarVisibility="Auto"/>
+        <TextBlock Text="Always copy this address (optional)" Style="{StaticResource FieldLabel}" Margin="0,12,0,5"/>
+        <TextBox x:Name="NotifyCopyBox" MaxLength="254" Padding="8,6" BorderBrush="{DynamicResource LineStrong}" ToolTip="One address, such as a security team's mailbox. Empty it to stop the copies."/>
+        <TextBlock x:Name="NotifyCopyNote" Foreground="{DynamicResource Muted}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0" Text="It gets a copy of every email, and is told about agents that have nobody to email. Kept for the next time."/>
       </StackPanel>
     </StackPanel>
     <TextBlock Grid.Row="3" Text="You can reverse this with the opposite action or Undo last run." Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,12,0,0"/>
@@ -9484,6 +9555,18 @@ function Update-ConfirmNotify {
     if (-not $on -or $note.Text) { return }
     & (New-UiPump $note $Window.Dispatcher) 'Reading the owners and sponsors...'
     $note.Text = try { Format-NotifyPlan (Get-NotifyPlan -Packages $Window.Tag) } catch { "The owners and sponsors could not be read: $($_.Exception.Message)" }
+}
+
+# Whether the dialog can close: with the emails on, the copy address must be empty or one email address.
+function Test-ConfirmNotifyCopy {
+    param([System.Windows.Window]$Window)
+    $box = $Window.FindName('NotifyCopyBox')
+    if (-not $Window.FindName('NotifyBox').IsChecked -or -not $box.Text.Trim() -or $box.Text.Trim() -match $script:MailAddressPattern) { return $true }
+    $note = $Window.FindName('NotifyCopyNote')
+    $note.Text = 'Enter one email address, or leave this empty.'
+    $note.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'DangerText')
+    [void]$box.Focus()
+    $false
 }
 
 function New-ConfirmDialog {
@@ -9512,8 +9595,9 @@ function New-ConfirmDialog {
     }
     $d.Tag = @($Rows | ForEach-Object { $_.Package })
     $script:confirmDialog = $d
+    $d.FindName('NotifyCopyBox').Text = Get-SavedNotifyCopy
     $d.FindName('NotifyBox').Add_Click({ Update-ConfirmNotify $script:confirmDialog })
-    $ok.Add_Click({ $script:confirmDialog.DialogResult = $true })
+    $ok.Add_Click({ if (Test-ConfirmNotifyCopy $script:confirmDialog) { $script:confirmDialog.DialogResult = $true } })
     $d
 }
 
@@ -10230,13 +10314,15 @@ function Invoke-EndpointAiBlockAction {
         if ($why) { [void][Windows.MessageBox]::Show("$($row.Tool) on $($row.Device) cannot be blocked.`n`n$why", 'Block', 'OK', 'Information'); return }
         $files = @(Get-LocalAgentBlockPaths $row)
         $list = (($files | Select-Object -First 8 | ForEach-Object { "  $_" }) -join "`n") + $(if ($files.Count -gt 8) { "`n  ... and $($files.Count - 8) more" } else { '' })
-        $caution = Get-LocalAgentBlockWarning $row
-        $text = "Block $($row.Tool) on $($row.Device)?`n`nMicrosoft Defender will stop and quarantine these files on that device, and do so again whenever they appear (an update into a new version folder is covered). Other devices are not affected.`n`n$list`n`n$(if ($caution) { "$caution`n`n" })Removing the block stops further quarantines, but files already quarantined stay quarantined until restored in Microsoft Defender."
+        $before = $note.Text; $note.Text = "Checking what Defender knows of the files of $($row.Tool)..."; & $pump
+        $caution = Get-LocalAgentBlockWarning -Row $row -Facts (Get-LocalAgentFileFacts -Rows @($row))
+        $note.Text = $before
+        $text = "Block $($row.Tool) on $($row.Device)?`n`n$(if ($caution) { "This block may not work. $caution`n`n" })Microsoft Defender is asked to stop and quarantine these files on that device, and do so again whenever they appear (an update into a new version folder is covered). Other devices are not affected.`n`n$list`n`nRemoving the block stops further quarantines, but files already quarantined stay quarantined until restored in Microsoft Defender."
         if ([Windows.MessageBox]::Show($text, 'Confirm the action', 'YesNo', 'Warning', 'No') -ne 'Yes') { return }
         if ($script:ctx) { & $script:ctx.NewLogPath 'block-local-agent' }
         $note.Text = "Creating the block rule for $($row.Tool) on $($row.Device)..."; & $pump
         $rec = @(Invoke-LocalAgentBlock -Rows @($row) -PassThru)[0]
-        if ($rec.Result -eq 'Done') { $row.Blocked = 'Blocked'; $note.Text = "Blocked. Defender runs the rule within the hour and then stops and quarantines the files of $($row.Tool) on $($row.Device)." }
+        if ($rec.Result -eq 'Done') { $row.Blocked = 'Blocked'; $note.Text = "The block rule is in place. Defender runs it within the hour$(if ($caution) { ', but it may only raise alerts. Check' } else { ' and then stops and quarantines the files of' }) $($row.Tool) on $($row.Device)." }
         elseif ($rec.Result -eq 'Failed') { $note.Text = 'The block failed.'; [void][Windows.MessageBox]::Show($rec.Error, 'Block failed', 'OK', 'Warning') }
         else { $note.Text = [string]$rec.Error }
     } else {
@@ -14039,6 +14125,11 @@ function New-ConsoleWindow {
         $yes = [bool]$dialog.ShowDialog()
         $script:Notify = $yes -and [bool]$dialog.FindName('NotifyBox').IsChecked
         $script:NotifyReason = if ($script:Notify) { [string]$dialog.FindName('NotifyReasonBox').Text } else { '' }
+        $script:NotifyCopy = if ($script:Notify) { $dialog.FindName('NotifyCopyBox').Text.Trim() } else { '' }
+        if ($script:Notify -and $script:NotifyCopy -ne (Get-SavedNotifyCopy)) {
+            try { Set-ConsoleSetting -Name 'NotifyCopy' -Value $script:NotifyCopy }
+            catch { [void][Windows.MessageBox]::Show("The copy address is used for this run, but it could not be kept for the next time.`n`n$($_.Exception.Message)", 'Email the owners and sponsors', 'OK', 'Information') }
+        }
         $yes
     }
 
@@ -14415,6 +14506,7 @@ function Show-Console {
 }
 
 if ($script:LoadOnly) { return }
+if ($Notify -and -not $PSBoundParameters.ContainsKey('NotifyCopy')) { $NotifyCopy = Get-SavedNotifyCopy }
 
 switch ($PSCmdlet.ParameterSetName) {
     'Gui' { Show-Console }
@@ -14759,8 +14851,9 @@ switch ($PSCmdlet.ParameterSetName) {
             @{ n = 'files Defender would quarantine'; e = { (Get-LocalAgentBlockPaths $_) -join '; ' } }, @{ n = 'cannot block because'; e = { Test-LocalAgentBlockable $_ } } | ConvertTo-ConsoleSafe | Format-Table -AutoSize -Wrap | Out-Host
         $ready = @($found | Where-Object { -not (Test-LocalAgentBlockable $_) -and $_.Blocked -ne 'Blocked' })
         if ($ready.Count -eq 0) { Write-Host 'Nothing to block: each match is already blocked or cannot be blocked.' -ForegroundColor Yellow; break }
-        foreach ($r in $ready) { $w = Get-LocalAgentBlockWarning $r; if ($w) { Write-Warning ("{0} on {1}: {2}" -f $r.Tool, $r.Device, $w) } }
-        Write-Host ("Defender will stop and quarantine the files listed above on {0} device(s), only the ones named, each time they appear. Removing the block stops that, but files already quarantined stay quarantined until restored in Microsoft Defender." -f @($ready | ForEach-Object { $_.Device } | Get-Distinct).Count) -ForegroundColor Yellow
+        $facts = Get-LocalAgentFileFacts -Rows $ready
+        foreach ($r in $ready) { $w = Get-LocalAgentBlockWarning -Row $r -Facts $facts; if ($w) { Write-Warning ("{0} on {1}: {2}" -f $r.Tool, $r.Device, $w) } }
+        Write-Host ("Defender is asked to stop and quarantine the files listed above on {0} device(s), only the ones named, each time they appear. Removing the block stops that, but files already quarantined stay quarantined until restored in Microsoft Defender." -f @($ready | ForEach-Object { $_.Device } | Get-Distinct).Count) -ForegroundColor Yellow
         if (-not (Confirm-Batch -Count $ready.Count -Action 'block (stop and quarantine)')) { Write-Host 'Cancelled.'; break }
         Invoke-LocalAgentBlock -Rows $ready
     }
